@@ -1,0 +1,176 @@
+# tfc2s3
+
+Copy Terraform state out of HCP Terraform (Terraform Cloud) or Terraform
+Enterprise and into an S3 bucket, for every workspace in an organization at
+once.
+
+HashiCorp's own `tf-migrate` only moves state *into* HCP Terraform, and
+`terraform init -migrate-state` does not migrate out of a `cloud` block.
+tfc2s3 covers the way out: it reads each workspace's state through the API,
+checks it, and writes it to the object key your S3 backend will read.
+
+> **Status: early.** `list` and `export` work. Rewriting `cloud {}` blocks,
+> migrating variables and replacing runs are not automated; see
+> [What this does not migrate](#what-this-does-not-migrate).
+
+## Install
+
+```sh
+go install github.com/Kajabi/tfc2s3@latest
+```
+
+Or build from a checkout:
+
+```sh
+go build -o tfc2s3 .
+```
+
+## Authentication
+
+| For | Looked up in |
+|---|---|
+| HCP Terraform | `TFE_TOKEN`, then `TF_TOKEN_<hostname>` (e.g. `TF_TOKEN_app_terraform_io`), then the credentials file written by `terraform login` |
+| AWS | the standard credential chain: `AWS_PROFILE`, SSO, environment variables, instance or task role |
+
+The token needs read access to the workspaces and their state versions.
+`--lock` additionally needs permission to lock workspaces.
+
+## Usage
+
+### See what you have
+
+```sh
+tfc2s3 list --org my-org
+tfc2s3 list --org my-org --tag repo:infra --workspace '*-prod'
+```
+
+Prints each workspace with its resource count, Terraform version, execution
+mode, lock state, VCS repository, working directory and tags. Add `--json`
+for machine-readable output.
+
+### Copy state
+
+```sh
+# What would be copied, and where to. Reads only.
+tfc2s3 export --org my-org --to s3://my-tfstate-bucket/tfc --dry-run
+
+# Copy the current state of every workspace.
+tfc2s3 export --org my-org --to s3://my-tfstate-bucket/tfc
+
+# Also keep every earlier state version.
+tfc2s3 export --org my-org --to s3://my-tfstate-bucket/tfc --history
+```
+
+`export` never modifies or deletes anything in HCP Terraform unless you pass
+`--lock`. It is safe to run repeatedly; each run overwrites the objects with
+the workspace's current state, so enable versioning on the bucket.
+
+| Flag | Meaning |
+|---|---|
+| `--to` | `s3://bucket[/prefix]`, or a local directory |
+| `--key` | Object key template. Default `{{.Workspace}}/terraform.tfstate` |
+| `--tag`, `--workspace`, `--exclude` | Select workspaces by tag or name glob |
+| `--history` | Also copy earlier state versions to `<key>.history/<serial>-<id>.tfstate` |
+| `--lock` | Lock each workspace before reading it, and leave it locked |
+| `--dry-run` | Report without downloading or writing |
+| `--sse`, `--kms-key-id` | `AES256` or `aws:kms`; default is the bucket's own setting |
+| `--region` | Bucket region, if not in your AWS configuration |
+| `--concurrency` | Workspaces copied in parallel (default 4) |
+| `--hostname` | Terraform Enterprise host (default `app.terraform.io`) |
+| `--json` | Print one result per workspace as JSON |
+
+The exit status is non-zero if any workspace failed. A workspace that has
+never had a run has no state; it is reported as `no state` and is not a
+failure.
+
+Every downloaded file is checked before it is written: it must parse as a
+state file and its `serial` must match the one the API reported. Objects in
+S3 carry the workspace, state version ID, serial, lineage and Terraform
+version as metadata.
+
+### Choosing keys
+
+The `--key` template decides where each state lands, so pick the layout your
+new backend configuration expects. Available fields: `.Workspace`, `.Org`,
+`.WorkspaceID`, `.WorkingDirectory` (leading and trailing slashes removed)
+and `.Tags`.
+
+One state per configuration, each with its own `key`:
+
+```sh
+tfc2s3 export --org my-org --to s3://my-tfstate-bucket --key '{{.Workspace}}/terraform.tfstate'
+```
+
+```hcl
+terraform {
+  backend "s3" {
+    bucket = "my-tfstate-bucket"
+    key    = "network-prod/terraform.tfstate"
+    region = "us-east-1"
+  }
+}
+```
+
+One configuration with several CLI workspaces: the S3 backend stores a
+non-default workspace at `<workspace_key_prefix>/<workspace>/<key>`, and
+`workspace_key_prefix` defaults to `env:`.
+
+```sh
+tfc2s3 export --org my-org --workspace 'services-*' --to s3://my-tfstate-bucket \
+  --key 'env:/{{.Workspace}}/services/terraform.tfstate'
+```
+
+tfc2s3 refuses a template that would give two workspaces the same key.
+
+## Cutting a workspace over
+
+1. **Rehearse.** Run `export` without `--lock` and confirm the objects land
+   where you expect.
+2. **Stop runs.** Make sure no run is queued or applying.
+3. **Final copy.** Run `export --lock` for the workspaces you are moving.
+   The lock keeps anything from writing state after the copy. If a workspace
+   was already locked, tfc2s3 says so: confirm it is not held by a run.
+4. **Switch the backend.** Replace the `cloud {}` block with `backend "s3"`
+   and run `terraform init -reconfigure`.
+5. **Verify.** `terraform plan` should report no changes.
+6. Leave the old workspace locked until you are confident, then delete it.
+
+## What this does not migrate
+
+State is only part of leaving HCP Terraform. You still need to handle:
+
+- **Runs.** VCS-driven and agent-executed workspaces need something else to
+  run plan and apply (CI, Atlantis, and so on).
+- **Variables.** Workspace and variable-set values are not copied. Sensitive
+  values cannot be read back through the API at all.
+- **Locking.** S3-native locking (`use_lockfile`) needs Terraform 1.10 or
+  later. Older versions need a DynamoDB lock table.
+- **Cross-workspace references.** `terraform_remote_state` with
+  `backend = "remote"` and `tfe_outputs` data sources must be repointed.
+- **Everything else in the workspace.** Run triggers, notifications, team
+  access, policy sets.
+- **Terraform version.** State written by a newer Terraform cannot be read
+  by an older one. Keep using each workspace's version (shown by `list`).
+
+## Security
+
+State files contain secrets in plain text. Use a private bucket with
+versioning, default encryption and a narrow bucket policy. When exporting to
+a local directory, files are created with mode `0600`; delete them when you
+are done.
+
+The API token is sent only to the host you name with `--hostname` and, for
+HCP Terraform, to the `*.terraform.io` host that serves state downloads.
+
+## Development
+
+```sh
+go test ./...
+```
+
+Tests run against in-process fakes of the HCP Terraform API and S3; they need
+no credentials and no network.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

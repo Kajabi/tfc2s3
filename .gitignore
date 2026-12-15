@@ -1,0 +1,7 @@
+# Built binary
+/tfc2s3
+/dist/
+
+# State files hold secrets: never commit an export.
+*.tfstate
+*.tfstate.*
