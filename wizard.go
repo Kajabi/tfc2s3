@@ -87,7 +87,7 @@ func (a *app) cmdWizard(ctx context.Context, args []string) error {
 		return err
 	}
 	a.ui.Summary("", []ui.Pair{
-		{Key: "From", Value: fmt.Sprintf("%s on %s", a.ui.Bold(e.org), e.hostname)},
+		{Key: "From", Value: fmt.Sprintf("%s on %s", a.ui.Bold(e.org), e.host())},
 		{Key: "Workspaces", Value: fmt.Sprintf("%s  %s", a.ui.Bold(strconv.Itoa(len(wss))), a.ui.Dim(sample(wss)))},
 		{Key: "To", Value: a.ui.Bold(e.dest)},
 		{Key: "Example", Value: a.ui.Dim(st.Location(keys[wss[0].ID]))},

@@ -1,18 +1,38 @@
 // Package tfctest is an in-process fake of the HCP Terraform API, serving
 // just enough of it to exercise tfc2s3 in tests.
 //
-// It serves one organization, "acme", with three workspaces: app-dev
+// New serves one organization, "acme", with three workspaces: app-dev
 // (ws-1, three state versions of which the oldest is discarded), app-prod
 // (ws-2, one state version) and empty (ws-3, no state).
+//
+// NewDemo serves a larger fictional organization for trying tfc2s3 by hand
+// and for recording its documentation; see the demo command beside it.
 package tfctest
 
 import (
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 )
+
+// Workspace is one workspace the fake serves.
+type Workspace struct {
+	ID, Name         string
+	Tags             []string
+	Resources        int
+	Terraform        string
+	WorkingDirectory string
+	VCSRepo          string
+	// Serials are the serials of its state versions, newest first. Empty
+	// means the workspace has no state. A negative serial is a discarded
+	// version that can no longer be downloaded.
+	Serials []int
+}
 
 // Token is the only API token the fake accepts.
 const Token = "test-token"
@@ -24,6 +44,8 @@ type Server struct {
 	locked         map[string]bool
 	throttle       int
 	serialOverride map[string]int
+	workspaces     []Workspace
+	pageSize       int
 }
 
 // SetThrottle makes the next n authenticated requests fail with 429.
@@ -62,7 +84,69 @@ func (f *Server) Locked() map[string]bool {
 // New starts a fake that is shut down when the test ends.
 func New(t testing.TB) *Server {
 	t.Helper()
-	f := &Server{locked: map[string]bool{}, serialOverride: map[string]int{}}
+	f := newServer([]Workspace{
+		{ID: "ws-2", Name: "app-prod", Tags: []string{"env:prod", "team:app"}, Resources: 7, VCSRepo: "acme/infra", Serials: []int{9}},
+		{ID: "ws-1", Name: "app-dev", Tags: []string{"env:dev", "team:app"}, Resources: 5, WorkingDirectory: "/aws/app", Serials: []int{3, 2, -1}},
+		{ID: "ws-3", Name: "empty"},
+	}, 2) // two per page, to exercise pagination
+	f.Server = httptest.NewServer(f.handler())
+	t.Cleanup(f.Close)
+	return f
+}
+
+// NewDemo starts a fake serving a fictional organization on addr
+// ("127.0.0.1:0" for any free port). The caller closes it.
+func NewDemo(addr string) (*Server, error) {
+	var wss []Workspace
+	add := func(name string, resources, serial int, tags ...string) {
+		w := Workspace{
+			ID: fmt.Sprintf("ws-demo%02d", len(wss)+1), Name: name, Tags: tags, Resources: resources,
+			Terraform: "1.7.5", VCSRepo: "acme/infrastructure", WorkingDirectory: strings.SplitN(name, "-", 2)[0],
+		}
+		if serial > 0 {
+			w.Serials = []int{serial, serial - 1, serial - 2}
+		}
+		wss = append(wss, w)
+	}
+	for _, env := range []string{"dev", "staging", "prod"} {
+		add("network-"+env, 86, 41, "env:"+env, "team:platform")
+		add("cluster-"+env, 214, 118, "env:"+env, "team:platform")
+		add("databases-"+env, 57, 73, "env:"+env, "team:data")
+		add("services-"+env, 342, 260, "env:"+env, "team:apps")
+	}
+	add("dns", 128, 97, "team:platform")
+	add("iam", 203, 152, "team:security")
+	add("sandbox", 0, 0, "env:dev")
+
+	f := newServer(wss, 100)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	f.Server = httptest.NewUnstartedServer(f.handler())
+	f.Server.Listener.Close()
+	f.Server.Listener = ln
+	f.Server.Start()
+	return f, nil
+}
+
+func newServer(wss []Workspace, pageSize int) *Server {
+	return &Server{locked: map[string]bool{}, serialOverride: map[string]int{}, workspaces: wss, pageSize: pageSize}
+}
+
+// stateVersionID names the state version of a workspace at a serial. The
+// test workspaces keep the short IDs the tests refer to.
+func stateVersionID(w Workspace, serial int) string {
+	if serial < 0 {
+		serial = -serial
+	}
+	if strings.HasPrefix(w.Name, "app-") {
+		return fmt.Sprintf("sv-%s-%d", strings.TrimPrefix(w.Name, "app-"), serial)
+	}
+	return fmt.Sprintf("sv-%s-%d", w.Name, serial)
+}
+
+func (f *Server) handler() http.Handler {
 	mux := http.NewServeMux()
 
 	authed := func(h http.HandlerFunc) http.HandlerFunc {
@@ -85,56 +169,102 @@ func New(t testing.TB) *Server {
 			h(w, r)
 		}
 	}
+	write := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Content-Type", "application/vnd.api+json")
+		json.NewEncoder(w).Encode(v)
+	}
+	type obj = map[string]any
+	stateVersion := func(ws Workspace, serial int) obj {
+		id := stateVersionID(ws, serial)
+		attrs := obj{"serial": serial, "terraform-version": "1.7.5", "created-at": "2026-01-02T03:04:05.000Z",
+			"hosted-state-download-url": f.URL + "/download/" + id}
+		if serial < 0 {
+			attrs["serial"], attrs["hosted-state-download-url"] = -serial, ""
+		}
+		return obj{"id": id, "attributes": attrs}
+	}
+	find := func(match func(Workspace) bool) (Workspace, bool) {
+		for _, ws := range f.workspaces {
+			if match(ws) {
+				return ws, true
+			}
+		}
+		return Workspace{}, false
+	}
 
 	mux.HandleFunc("GET /api/v2/account/details", authed(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"data":{"id":"user-1","attributes":{"username":"ada","email":"ada@example.com"}}}`)
+		write(w, obj{"data": obj{"id": "user-1", "attributes": obj{"username": "ada", "email": "ada@example.com"}}})
 	}))
 	mux.HandleFunc("GET /api/v2/organizations", authed(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"data":[{"id":"acme","attributes":{"name":"acme"}}],"meta":{"pagination":{"next-page":null}}}`)
+		write(w, obj{"data": []obj{{"id": "acme", "attributes": obj{"name": "acme"}}}, "meta": obj{"pagination": obj{"next-page": nil}}})
 	}))
 	mux.HandleFunc("GET /api/v2/organizations/acme/workspaces", authed(func(w http.ResponseWriter, r *http.Request) {
-		// Two pages, to exercise pagination.
-		if r.URL.Query().Get("page[number]") == "2" {
-			fmt.Fprint(w, `{"data":[
-				{"id":"ws-3","attributes":{"name":"empty","tag-names":[],"working-directory":null,"vcs-repo":null}}
-			],"meta":{"pagination":{"next-page":null}}}`)
+		var want []string
+		if t := r.URL.Query().Get("search[tags]"); t != "" {
+			want = strings.Split(t, ",")
+		}
+		var matched []Workspace
+		for _, ws := range f.workspaces {
+			has := 0
+			for _, t := range want {
+				for _, have := range ws.Tags {
+					if have == t {
+						has++
+						break
+					}
+				}
+			}
+			if has == len(want) {
+				matched = append(matched, ws)
+			}
+		}
+		page := 1
+		fmt.Sscanf(r.URL.Query().Get("page[number]"), "%d", &page)
+		start, end := (page-1)*f.pageSize, page*f.pageSize
+		var next any
+		if end < len(matched) {
+			next = page + 1
+		} else {
+			end = len(matched)
+		}
+		data := []obj{}
+		for _, ws := range matched[min(start, len(matched)):end] {
+			attrs := obj{"name": ws.Name, "tag-names": append([]string{}, ws.Tags...), "resource-count": ws.Resources,
+				"terraform-version": ws.Terraform, "execution-mode": "remote", "locked": f.Locked()[ws.ID],
+				"working-directory": nil, "vcs-repo": nil}
+			if ws.WorkingDirectory != "" {
+				attrs["working-directory"] = ws.WorkingDirectory
+			}
+			if ws.VCSRepo != "" {
+				attrs["vcs-repo"] = obj{"identifier": ws.VCSRepo}
+			}
+			data = append(data, obj{"id": ws.ID, "attributes": attrs})
+		}
+		write(w, obj{"data": data, "meta": obj{"pagination": obj{"next-page": next}}})
+	}))
+	mux.HandleFunc("GET /api/v2/workspaces/{id}/current-state-version", authed(func(w http.ResponseWriter, r *http.Request) {
+		ws, ok := find(func(ws Workspace) bool { return ws.ID == r.PathValue("id") })
+		if !ok || len(ws.Serials) == 0 {
+			http.NotFound(w, r)
 			return
 		}
-		fmt.Fprint(w, `{"data":[
-			{"id":"ws-2","attributes":{"name":"app-prod","tag-names":["env:prod","team:app"],"resource-count":7,"vcs-repo":{"identifier":"acme/infra"}}},
-			{"id":"ws-1","attributes":{"name":"app-dev","tag-names":["env:dev","team:app"],"resource-count":5,"working-directory":"/aws/app"}}
-		],"meta":{"pagination":{"next-page":2}}}`)
-	}))
-
-	sv := func(id string, serial int) string {
-		return fmt.Sprintf(`{"id":%q,"attributes":{"serial":%d,"terraform-version":"1.7.5","created-at":"2026-01-02T03:04:05.000Z","hosted-state-download-url":"%s/download/%s"}}`,
-			id, serial, f.URL, id)
-	}
-	mux.HandleFunc("GET /api/v2/workspaces/{id}/current-state-version", authed(func(w http.ResponseWriter, r *http.Request) {
-		switch r.PathValue("id") {
-		case "ws-1":
-			fmt.Fprintf(w, `{"data":%s}`, sv("sv-dev-3", 3))
-		case "ws-2":
-			fmt.Fprintf(w, `{"data":%s}`, sv("sv-prod-9", 9))
-		default:
-			http.NotFound(w, r)
-		}
+		write(w, obj{"data": stateVersion(ws, ws.Serials[0])})
 	}))
 	mux.HandleFunc("GET /api/v2/state-versions", authed(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("filter[organization][name]") != "acme" {
 			http.Error(w, "unexpected organization filter", http.StatusBadRequest)
 			return
 		}
-		switch r.URL.Query().Get("filter[workspace][name]") {
-		case "app-dev":
-			// The oldest version has been discarded and cannot be downloaded.
-			fmt.Fprintf(w, `{"data":[%s,%s,{"id":"sv-dev-1","attributes":{"serial":1,"hosted-state-download-url":""}}],"meta":{"pagination":{"next-page":null}}}`,
-				sv("sv-dev-3", 3), sv("sv-dev-2", 2))
-		case "app-prod":
-			fmt.Fprintf(w, `{"data":[%s],"meta":{"pagination":{"next-page":null}}}`, sv("sv-prod-9", 9))
-		default:
+		ws, ok := find(func(ws Workspace) bool { return ws.Name == r.URL.Query().Get("filter[workspace][name]") })
+		if !ok {
 			http.Error(w, "unexpected workspace filter", http.StatusBadRequest)
+			return
 		}
+		data := []obj{}
+		for _, serial := range ws.Serials {
+			data = append(data, stateVersion(ws, serial))
+		}
+		write(w, obj{"data": data, "meta": obj{"pagination": obj{"next-page": nil}}})
 	}))
 	mux.HandleFunc("POST /api/v2/workspaces/{id}/actions/lock", authed(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -148,16 +278,21 @@ func New(t testing.TB) *Server {
 	}))
 	mux.HandleFunc("GET /download/{id}", authed(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		serial := map[string]int{"sv-dev-3": 3, "sv-dev-2": 2, "sv-prod-9": 9}[id]
-		f.mu.Lock()
-		if o, ok := f.serialOverride[id]; ok {
-			serial = o
+		for _, ws := range f.workspaces {
+			for _, serial := range ws.Serials {
+				if serial < 0 || stateVersionID(ws, serial) != id {
+					continue
+				}
+				f.mu.Lock()
+				if o, ok := f.serialOverride[id]; ok {
+					serial = o
+				}
+				f.mu.Unlock()
+				fmt.Fprintf(w, `{"version":4,"terraform_version":"1.7.5","serial":%d,"lineage":"lineage-%s","resources":[]}`, serial, id)
+				return
+			}
 		}
-		f.mu.Unlock()
-		fmt.Fprintf(w, `{"version":4,"terraform_version":"1.7.5","serial":%d,"lineage":"lineage-%s","resources":[]}`, serial, id)
+		http.NotFound(w, r)
 	}))
-
-	f.Server = httptest.NewServer(mux)
-	t.Cleanup(f.Close)
-	return f
+	return mux
 }

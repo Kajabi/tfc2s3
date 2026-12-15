@@ -72,7 +72,10 @@ func TokenSettingsURL(hostname string) string {
 	if hostname == "" {
 		hostname = DefaultHostname
 	}
-	return "https://" + hostname + "/app/settings/tokens"
+	if !strings.Contains(hostname, "://") {
+		hostname = "https://" + hostname
+	}
+	return strings.TrimRight(hostname, "/") + "/app/settings/tokens"
 }
 
 // CredentialsFile returns the path of the file `terraform login` writes.

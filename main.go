@@ -186,6 +186,14 @@ func (a *app) parse(fs *flag.FlagSet, c *common, args []string) error {
 	return nil
 }
 
+// host is the hostname as shown to people: without a scheme.
+func (c *common) host() string {
+	if i := strings.Index(c.hostname, "://"); i >= 0 {
+		return c.hostname[i+3:]
+	}
+	return c.hostname
+}
+
 // canAsk reports whether it is acceptable to prompt.
 func (a *app) canAsk(c *common) bool { return a.terminal && !c.noInput }
 
@@ -207,7 +215,7 @@ func (a *app) connect(ctx context.Context, c *common, verbose bool) (*tfc.Client
 		if !a.canAsk(c) {
 			return nil, err
 		}
-		a.ui.Warn("No Terraform Cloud token found for %s.", a.ui.Bold(c.hostname))
+		a.ui.Warn("No Terraform Cloud token found for %s.", a.ui.Bold(c.host()))
 		return a.askToken(ctx, c)
 	}
 	client, err := tfc.New(c.hostname, token, "tfc2s3/"+version)
@@ -222,12 +230,12 @@ func (a *app) connect(ctx context.Context, c *common, verbose bool) (*tfc.Client
 	switch {
 	case tfc.IsUnauthorized(err):
 		if !a.canAsk(c) {
-			return nil, fmt.Errorf("%s rejected the token from %s; create a new one at %s", c.hostname, source, tfc.TokenSettingsURL(c.hostname))
+			return nil, fmt.Errorf("%s rejected the token from %s; create a new one at %s", c.host(), source, tfc.TokenSettingsURL(c.hostname))
 		}
-		a.ui.Warn("%s rejected the token from %s. It may have expired.", a.ui.Bold(c.hostname), source)
+		a.ui.Warn("%s rejected the token from %s. It may have expired.", a.ui.Bold(c.host()), source)
 		return a.askToken(ctx, c)
 	case err != nil && !errors.Is(err, tfc.ErrNotFound):
-		return nil, fmt.Errorf("reaching %s: %w", c.hostname, err)
+		return nil, fmt.Errorf("reaching %s: %w", c.host(), err)
 	}
 	if verbose {
 		a.signedIn(c, acct, "token from "+source)
@@ -240,7 +248,7 @@ func (a *app) signedIn(c *common, acct tfc.Account, how string) {
 	if who == "" {
 		who = "a team or organization token"
 	}
-	a.ui.OK("Signed in to %s as %s %s", c.hostname, a.ui.Bold(who), a.ui.Dim("("+how+")"))
+	a.ui.OK("Signed in to %s as %s %s", c.host(), a.ui.Bold(who), a.ui.Dim("("+how+")"))
 }
 
 // askToken prompts for a token until one works, then offers to save it.
@@ -263,11 +271,11 @@ func (a *app) askToken(ctx context.Context, c *common) (*tfc.Client, error) {
 			return e
 		})
 		if tfc.IsUnauthorized(err) {
-			a.ui.Fail("%s rejected that token. Check that you copied all of it and try again.", c.hostname)
+			a.ui.Fail("%s rejected that token. Check that you copied all of it and try again.", c.host())
 			continue
 		}
 		if err != nil && !errors.Is(err, tfc.ErrNotFound) {
-			return nil, fmt.Errorf("reaching %s: %w", c.hostname, err)
+			return nil, fmt.Errorf("reaching %s: %w", c.host(), err)
 		}
 		a.signedIn(c, acct, "token you entered")
 
