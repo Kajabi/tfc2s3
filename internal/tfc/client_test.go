@@ -66,3 +66,19 @@ func TestDiscoverToken(t *testing.T) {
 		t.Errorf("TFE_TOKEN should win: %q", tok)
 	}
 }
+
+func TestTokenEnv(t *testing.T) {
+	t.Setenv("TFE_TOKEN", "")
+	t.Setenv("TF_TOKEN_app_terraform_io", "")
+	if got := TokenEnv("app.terraform.io"); got != "" {
+		t.Errorf("TokenEnv with nothing set = %q", got)
+	}
+	t.Setenv("TF_TOKEN_app_terraform_io", "x")
+	if got := TokenEnv(""); got != "TF_TOKEN_app_terraform_io" {
+		t.Errorf("TokenEnv = %q, want the host variable", got)
+	}
+	t.Setenv("TFE_TOKEN", "y")
+	if got := TokenEnv("app.terraform.io"); got != "TFE_TOKEN" {
+		t.Errorf("TokenEnv = %q, want TFE_TOKEN", got)
+	}
+}

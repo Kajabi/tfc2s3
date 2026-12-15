@@ -9,7 +9,7 @@ HashiCorp's own `tf-migrate` only moves state *into* HCP Terraform, and
 tfc2s3 covers the way out: it reads each workspace's state through the API,
 checks it, and writes it to the object key your S3 backend will read.
 
-> **Status: early.** `list` and `export` work. Rewriting `cloud {}` blocks,
+> **Status: early.** The guided walk-through, `list` and `export` work. Rewriting `cloud {}` blocks,
 > migrating variables and replacing runs are not automated; see
 > [What this does not migrate](#what-this-does-not-migrate).
 
@@ -25,17 +25,76 @@ Or build from a checkout:
 go build -o tfc2s3 .
 ```
 
+## Quick start
+
+Run it with no arguments and it walks you through the whole thing:
+
+```sh
+tfc2s3
+```
+
+![The guided walk-through: signing in, choosing workspaces, reviewing and copying](docs/demo.gif)
+
+The walk-through:
+
+1. **Signs you in to Terraform Cloud.** If it finds no token, or the one it
+   finds is rejected, it tells you where to create one, takes it at a hidden
+   prompt, checks it, and offers to save it where `terraform login` would.
+2. **Lets you choose workspaces**: all of them, those with a tag, or a
+   hand-picked set.
+3. **Checks the destination.** It shows which AWS account you are signed in
+   to, confirms the bucket is reachable, and warns if versioning is off. If
+   you have no working AWS credentials it offers your configured profiles,
+   or a one-off paste of access keys that is never written to disk.
+4. **Asks rehearsal or cutover**, and whether to keep state history.
+5. **Shows a summary and waits for your go-ahead**, with the option of a dry
+   run first. When it finishes it prints the equivalent `tfc2s3 export`
+   command, so the next run needs no questions.
+
+Every answer can be given as a flag instead (`tfc2s3 wizard --org acme --to
+s3://bucket`), and anything given as a flag is not asked. Press Ctrl-C at
+any prompt to stop; nothing is changed until you confirm at the end.
+
+| | |
+|---|---|
+| **A token is asked for only if none works.** Input is hidden. ![Token prompt](docs/token.png) | **Choose workspaces** by tag, by hand, or all of them. ![Choosing workspaces by tag](docs/workspaces.png) |
+| **Review before anything is written.** ![Review summary](docs/review.png) | **A dry run, then the copy**, then the command to repeat it. ![Finished copy](docs/done.png) |
+
+### Try it without an account
+
+The recording above runs against a demo server that ships with the source. It
+serves a made-up organization, so you can walk through tfc2s3 without
+Terraform Cloud credentials or any real infrastructure:
+
+```sh
+go run ./internal/tfctest/demo &
+tfc2s3 --hostname http://localhost:8765     # when asked for a token: test-token
+```
+
+Give it a local folder as the destination and nothing leaves your machine.
+
 ## Authentication
+
+tfc2s3 looks in the usual places first and only asks when it finds nothing
+that works:
 
 | For | Looked up in |
 |---|---|
 | HCP Terraform | `TFE_TOKEN`, then `TF_TOKEN_<hostname>` (e.g. `TF_TOKEN_app_terraform_io`), then the credentials file written by `terraform login` |
-| AWS | the standard credential chain: `AWS_PROFILE`, SSO, environment variables, instance or task role |
+| AWS | `--profile`, then the standard credential chain: `AWS_PROFILE`, SSO, environment variables, instance or task role |
 
 The token needs read access to the workspaces and their state versions.
 `--lock` additionally needs permission to lock workspaces.
 
-## Usage
+In a terminal, `list` and `export` ask for whatever is missing too: a token,
+the organization, the destination, AWS credentials. In a script, in CI
+(`CI` set), with input piped, or with `--no-input`, tfc2s3 never asks. It
+exits with a message saying what to set.
+
+Set `ACCESSIBLE=1` for plain line-by-line prompts that work with screen
+readers. Colors follow `NO_COLOR`.
+
+## Scripted use
 
 ### See what you have
 
@@ -74,10 +133,12 @@ the workspace's current state, so enable versioning on the bucket.
 | `--lock` | Lock each workspace before reading it, and leave it locked |
 | `--dry-run` | Report without downloading or writing |
 | `--sse`, `--kms-key-id` | `AES256` or `aws:kms`; default is the bucket's own setting |
-| `--region` | Bucket region, if not in your AWS configuration |
+| `--profile` | AWS profile to use |
+| `--region` | Bucket region (detected automatically if omitted) |
 | `--concurrency` | Workspaces copied in parallel (default 4) |
 | `--hostname` | Terraform Enterprise host (default `app.terraform.io`) |
-| `--json` | Print one result per workspace as JSON |
+| `--json` | Print one result per workspace as JSON on stdout |
+| `--no-input` | Never ask questions; fail if something is missing |
 
 The exit status is non-zero if any workspace failed. A workspace that has
 never had a run has no state; it is reported as `no state` and is not a
@@ -168,8 +229,17 @@ HCP Terraform, to the `*.terraform.io` host that serves state downloads.
 go test ./...
 ```
 
-Tests run against in-process fakes of the HCP Terraform API and S3; they need
-no credentials and no network.
+Tests run against in-process fakes of the HCP Terraform API and S3, with
+scripted answers standing in for the prompts; they need no credentials and no
+network.
+
+To re-record the GIF and screenshots after changing the interface, with
+[vhs](https://github.com/charmbracelet/vhs) installed:
+
+```sh
+go build -o tfc2s3 . && go run ./internal/tfctest/demo &
+vhs docs/demo.tape
+```
 
 ## License
 

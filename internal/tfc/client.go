@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -375,4 +376,60 @@ func snippet(b []byte) string {
 		s = s[:300] + "…"
 	}
 	return s
+}
+
+// Account identifies the user or team a token belongs to.
+type Account struct {
+	Username string
+	Email    string
+}
+
+// Account returns who the client's token belongs to. It is the cheapest
+// call that proves a token works.
+func (c *Client) Account(ctx context.Context) (Account, error) {
+	body, err := c.do(ctx, http.MethodGet, c.api("/account/details", nil), nil, true)
+	if err != nil {
+		return Account{}, err
+	}
+	var doc struct {
+		Data struct {
+			Attributes struct {
+				Username string `json:"username"`
+				Email    string `json:"email"`
+			} `json:"attributes"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return Account{}, fmt.Errorf("decoding account: %w", err)
+	}
+	return Account{Username: doc.Data.Attributes.Username, Email: doc.Data.Attributes.Email}, nil
+}
+
+// ListOrganizations returns the names of the organizations the token can
+// see, sorted.
+func (c *Client) ListOrganizations(ctx context.Context) ([]string, error) {
+	var out []string
+	err := c.paginate(ctx, "/organizations", nil, func(data json.RawMessage) error {
+		var items []struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(data, &items); err != nil {
+			return err
+		}
+		for _, it := range items {
+			out = append(out, it.ID)
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out, err
+}
+
+// Hostname returns the host the client talks to.
+func (c *Client) Hostname() string { return c.base.Host }
+
+// IsUnauthorized reports whether err is the API rejecting the token.
+func IsUnauthorized(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && (apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden)
 }
