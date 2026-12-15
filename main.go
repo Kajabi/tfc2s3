@@ -280,6 +280,7 @@ func (a *app) askToken(ctx context.Context, c *common) (*tfc.Client, error) {
 		a.signedIn(c, acct, "token you entered")
 
 		path, _ := tfc.CredentialsFile()
+		path = tilde(path)
 		save, err := a.prompt.Confirm("Save this token for next time?",
 			"Stores it in "+path+", the same place `terraform login` keeps it.", true)
 		if err != nil {
@@ -478,6 +479,14 @@ func awsProblem(err error, profile string) string {
 		return "AWS profile " + profile + " does not exist."
 	}
 	return "No usable AWS credentials found" + named + "."
+}
+
+// tilde shortens a path under the home directory for display.
+func tilde(path string) string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(path, home+string(os.PathSeparator)) {
+		return "~" + path[len(home):]
+	}
+	return path
 }
 
 func firstOr(a, b string) string {

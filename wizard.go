@@ -118,14 +118,12 @@ func (a *app) cmdWizard(ctx context.Context, args []string) error {
 	if action == "dry" {
 		dry := e
 		dry.opts.DryRun, dry.opts.Lock = true, false
-		a.ui.Blank()
 		if _, err := a.copy(ctx, client, &dry, wss); err != nil {
 			return err
 		}
 		if e.set["dry-run"] {
 			return nil
 		}
-		a.ui.Blank()
 		ok, err := a.prompt.Confirm(fmt.Sprintf("Copy %d state files for real now?", len(wss)), "", true)
 		if err != nil {
 			return err
@@ -136,7 +134,9 @@ func (a *app) cmdWizard(ctx context.Context, args []string) error {
 	}
 
 	e.opts.DryRun = false
-	a.ui.Blank()
+	if action == "dry" {
+		a.ui.Blank()
+	}
 	_, copyErr := a.copy(ctx, client, &e, wss)
 
 	a.ui.Blank()
