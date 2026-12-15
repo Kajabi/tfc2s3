@@ -92,7 +92,7 @@ the organization, the destination, AWS credentials. In a script, in CI
 exits with a message saying what to set.
 
 Set `ACCESSIBLE=1` for plain line-by-line prompts that work with screen
-readers. Colors follow `NO_COLOR`.
+readers. Set `NO_COLOR`, or pass `--no-color`, to turn color off.
 
 ## Scripted use
 
@@ -140,6 +140,21 @@ the workspace's current state, so enable versioning on the bucket.
 | `--json` | Print one result per workspace as JSON on stdout |
 | `--no-input` | Never ask questions; fail if something is missing |
 
+Run `tfc2s3 export -h` for the same list with examples. A mistyped command or
+flag gets a suggestion (`unknown flag --tagg. Did you mean --tag?`).
+
+While it copies, tfc2s3 shows a progress bar with the workspaces in flight
+and the time so far, and says so when Terraform Cloud rate-limits it rather
+than looking stuck. In Ghostty, Windows Terminal and iTerm2 3.6.6 or later
+the terminal's own progress indicator (in the tab or taskbar) follows along.
+When it finishes:
+
+- the summary gives the counts, the total size and how long it took;
+- if any workspace failed, the failures are listed again and the command
+  that retries only those is printed;
+- after a copy to S3, it prints the `backend "s3"` block that reads one of
+  the files it just wrote, with the bucket, key and region filled in.
+
 The exit status is non-zero if any workspace failed. A workspace that has
 never had a run has no state; it is reported as `no state` and is not a
 failure.
@@ -148,6 +163,18 @@ Every downloaded file is checked before it is written: it must parse as a
 state file and its `serial` must match the one the API reported. Objects in
 S3 carry the workspace, state version ID, serial, lineage and Terraform
 version as metadata.
+
+### Shell completion
+
+```sh
+echo 'source <(tfc2s3 completion zsh)' >> ~/.zshrc      # or bash
+tfc2s3 completion fish > ~/.config/fish/completions/tfc2s3.fish
+```
+
+Completes commands and flags, and, using your saved Terraform Cloud token,
+the values of `--org`, `--tag`, `--workspace` and `--exclude`. Names are
+looked up from the organization given by `--org` or `TF_CLOUD_ORGANIZATION`
+and remembered for five minutes in your user cache directory.
 
 ### Choosing keys
 

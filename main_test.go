@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -234,7 +235,7 @@ func TestWizardSignsInToAWSAndWarnsAboutVersioning(t *testing.T) {
 		"AWS account 123456789012",
 		"Versioning is off",
 		"versioning is on",
-		"1 workspaces: 1 copied",
+		"1 workspace: 1 copied",
 		"locked",
 		"--tag env:prod --to s3://good-bucket --key 'env:/{{.Workspace}}/app/terraform.tfstate' --profile prod-admin --history --lock",
 	} {
@@ -388,5 +389,215 @@ func TestMissingAWSCredentialsErrorKeepsTheCause(t *testing.T) {
 	h.mustRun(t, 1, "export", "--hostname", f.URL, "--org", "acme", "--to", "s3://bucket")
 	if !strings.Contains(h.errOut.String(), "invalid configuration file") {
 		t.Errorf("the underlying cause was dropped:\n%s", h.errOut)
+	}
+}
+
+func TestMistypedCommandAndFlagGetASuggestionNotAHelpDump(t *testing.T) {
+	h := newHarness(t)
+	h.mustRun(t, 2, "exprot")
+	if got := h.errOut.String(); !strings.Contains(got, "Did you mean export?") || strings.Contains(got, "Credentials") {
+		t.Errorf("want a suggestion and no help page:\n%s", got)
+	}
+
+	h.errOut.Reset()
+	h.mustRun(t, 2, "export", "--tagg", "x")
+	got := h.errOut.String()
+	if !strings.Contains(got, "unknown flag --tagg. Did you mean --tag?") || !strings.Contains(got, "tfc2s3 export -h") {
+		t.Errorf("want a flag suggestion and a pointer to help:\n%s", got)
+	}
+	if strings.Contains(got, "--concurrency") {
+		t.Errorf("a mistyped flag must not print every flag:\n%s", got)
+	}
+
+	h.errOut.Reset()
+	h.mustRun(t, 2, "export", "--to")
+	if got := h.errOut.String(); !strings.Contains(got, "--to needs a value") {
+		t.Errorf("got:\n%s", got)
+	}
+}
+
+func TestHelpIsGroupedWithExamples(t *testing.T) {
+	h := newHarness(t)
+	h.mustRun(t, 0, "export", "-h")
+	got := h.out.String()
+	for _, want := range []string{"Examples", "Which workspaces", "Where it goes", "How it runs", "--dry-run", "--concurrency n", "(default 4)", "--no-color"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("help is missing %q\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "\n  -dry-run") {
+		t.Errorf("flags should be shown with two dashes:\n%s", got)
+	}
+	if h.errOut.Len() != 0 {
+		t.Errorf("help wrote to stderr: %s", h.errOut)
+	}
+}
+
+func TestFailuresAreRecappedWithARetryCommand(t *testing.T) {
+	f := tfctest.New(t)
+	f.OverrideSerial("sv-prod-9", 8)
+	h := newHarness(t)
+	saveToken(t, h.home, f.URL)
+	dest := t.TempDir()
+	h.mustRun(t, 1, "export", "--hostname", f.URL, "--org", "acme", "--to", dest)
+	got := h.errOut.String()
+	for _, want := range []string{
+		"3 workspaces: 1 copied",
+		"1 without state, 1 failed",
+		"To retry only that one:",
+		"--workspace app-prod --to " + dest,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output is missing %q\n%s", want, got)
+		}
+	}
+}
+
+// bucket is a store that looks like S3 to the code under test.
+type bucket struct{ store.Dir }
+
+func (b bucket) Location(key string) string { return "s3://acme-state/tfc/" + key }
+func (bucket) Region() string               { return "eu-west-1" }
+
+func TestCopyToS3EndsWithTheBackendBlock(t *testing.T) {
+	f := tfctest.New(t)
+	h := newHarness(t)
+	saveToken(t, h.home, f.URL)
+	h.whoAmI = func(context.Context, store.S3Options) (store.Identity, error) { return store.Identity{}, nil }
+	h.openStore = func(context.Context, string, store.S3Options) (store.Store, error) {
+		return bucket{store.Dir(t.TempDir())}, nil
+	}
+	h.mustRun(t, 0, "export", "--hostname", f.URL, "--org", "acme", "--to", "s3://acme-state/tfc")
+	got := h.errOut.String()
+	for _, want := range []string{
+		`backend "s3" {`,
+		`bucket = "acme-state"`,
+		`key    = "tfc/app-dev/terraform.tfstate"`,
+		`region = "eu-west-1"`,
+		"dynamodb_table", // the fake's state is from Terraform 1.7
+		"terraform init -reconfigure",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output is missing %q\n%s", want, got)
+		}
+	}
+
+	h.errOut.Reset()
+	h.mustRun(t, 0, "export", "--hostname", f.URL, "--org", "acme", "--to", "s3://acme-state/tfc", "--dry-run")
+	if strings.Contains(h.errOut.String(), "backend") {
+		t.Errorf("a dry run wrote nothing, so there is no backend to point at:\n%s", h.errOut)
+	}
+}
+
+func TestOlder(t *testing.T) {
+	for v, want := range map[string]bool{"1.7.5": true, "1.9.8": true, "1.10.0": false, "1.14.2": false, "2.0.0": false, "0.12.31": true, "": false, "latest": false} {
+		if got := older(v, 1, 10); got != want {
+			t.Errorf("older(%q, 1, 10) = %v, want %v", v, got, want)
+		}
+	}
+}
+
+func TestListFooterAndEmptyResult(t *testing.T) {
+	f := tfctest.New(t)
+	h := newHarness(t)
+	saveToken(t, h.home, f.URL)
+	h.mustRun(t, 0, "list", "--hostname", f.URL, "--org", "acme")
+	if got := h.errOut.String(); !strings.Contains(got, "3 workspaces") {
+		t.Errorf("footer is missing the totals:\n%s", got)
+	}
+	h.errOut.Reset()
+	h.out.Reset()
+	h.mustRun(t, 0, "list", "--hostname", f.URL, "--org", "acme", "--workspace", "nothing-*")
+	if got := h.errOut.String(); !strings.Contains(got, "No workspaces in acme match") || h.out.Len() != 0 {
+		t.Errorf("an empty list should say so and print no table:\n%s%s", h.out, got)
+	}
+}
+
+func TestComplete(t *testing.T) {
+	f := tfctest.New(t)
+	complete := func(t *testing.T, words ...string) []string {
+		t.Helper()
+		h := newHarness(t)
+		t.Setenv("XDG_CACHE_HOME", t.TempDir())
+		saveToken(t, h.home, f.URL)
+		h.profiles = func() []string { return []string{"dev-admin", "prod-admin"} }
+		h.mustRun(t, 0, append([]string{"__complete"}, words...)...)
+		if h.errOut.Len() != 0 {
+			t.Errorf("completion wrote to stderr: %s", h.errOut)
+		}
+		var values []string
+		for _, line := range strings.Split(strings.TrimSpace(h.out.String()), "\n") {
+			if v, _, _ := strings.Cut(line, "\t"); v != "" {
+				values = append(values, v)
+			}
+		}
+		return values
+	}
+	for _, tc := range []struct {
+		name  string
+		words []string
+		want  string
+	}{
+		{"commands", []string{"ex"}, "export"},
+		{"shells", []string{"completion", ""}, "bash zsh fish"},
+		{"flags", []string{"export", "--dr"}, "--dry-run"},
+		{"flags of list exclude export's", []string{"list", "--t"}, "--tag"},
+		{"fixed values", []string{"export", "--sse", ""}, "AES256 aws:kms"},
+		{"profiles", []string{"export", "--profile", "pr"}, "prod-admin"},
+		{"workspaces", []string{"export", "--hostname", f.URL, "--org", "acme", "--workspace", "app-"}, "app-dev app-prod"},
+		{"tags", []string{"list", "--hostname", f.URL, "--org", "acme", "--tag", ""}, "env:dev env:prod team:app"},
+		{"organizations", []string{"list", "--hostname", f.URL, "--org", ""}, "acme"},
+		{"no organization known", []string{"list", "--hostname", f.URL, "--workspace", ""}, ""},
+		{"a destination is left to the shell", []string{"export", "--to", ""}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := strings.Join(complete(t, tc.words...), " "); got != tc.want {
+				t.Errorf("complete %q = %q, want %q", tc.words, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCompletionScriptsParse(t *testing.T) {
+	for shell, check := range map[string][]string{"bash": {"bash", "-n"}, "zsh": {"zsh", "-n"}, "fish": {"fish", "--no-execute"}} {
+		t.Run(shell, func(t *testing.T) {
+			h := newHarness(t)
+			h.mustRun(t, 0, "completion", shell)
+			bin, err := exec.LookPath(check[0])
+			if err != nil {
+				t.Skipf("%s is not installed", shell)
+			}
+			file := filepath.Join(t.TempDir(), "completion")
+			if err := os.WriteFile(file, h.out.Bytes(), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.Command(bin, check[1], file).CombinedOutput(); err != nil {
+				t.Errorf("%s rejects its completion script: %v\n%s", shell, err, out)
+			}
+		})
+	}
+	h := newHarness(t)
+	h.mustRun(t, 2, "completion", "powershell")
+}
+
+func TestNoColorFlagIsAcceptedAnywhere(t *testing.T) {
+	f := tfctest.New(t)
+	h := newHarness(t)
+	saveToken(t, h.home, f.URL)
+	h.mustRun(t, 0, "--no-color", "list", "--hostname", f.URL, "--org", "acme")
+	h.mustRun(t, 0, "list", "--hostname", f.URL, "--org", "acme", "--no-color")
+}
+
+func TestDistance(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want int
+	}{{"export", "export", 0}, {"exprot", "export", 1}, {"lst", "list", 1}, {"tagg", "tag", 1}, {"abc", "xyz", 3}} {
+		if got := distance(tc.a, tc.b); got != tc.want {
+			t.Errorf("distance(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+	if got := closest("frobnicate", []string{"list", "export"}); got != "" {
+		t.Errorf("nothing is close to frobnicate, got %q", got)
 	}
 }

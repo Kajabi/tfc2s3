@@ -22,7 +22,7 @@ func (a *app) cmdWizard(ctx context.Context, args []string) error {
 	var e exportFlags
 	fs := flag.NewFlagSet("tfc2s3 wizard", flag.ContinueOnError)
 	e.register(fs)
-	if err := a.parse(fs, &e.common, args); err != nil {
+	if err := a.parse(fs, wizardHelp(), &e.common, args); err != nil {
 		return err
 	}
 	if !a.canAsk(&e.common) {
@@ -142,8 +142,10 @@ func (a *app) cmdWizard(ctx context.Context, args []string) error {
 	a.ui.Blank()
 	if copyErr == nil {
 		if e.opts.Lock {
-			a.ui.Info("The workspaces are locked in Terraform Cloud. Next, in each configuration:")
-			a.ui.Hint("replace the cloud {} block with backend \"s3\", run `terraform init -reconfigure`,\nthen `terraform plan` and expect no changes.")
+			a.ui.Info("The workspaces are now locked in Terraform Cloud, so these copies are final.")
+			if !store.IsS3(e.dest) {
+				a.ui.Hint("Next, in each configuration: replace the cloud {} block with backend \"s3\",\nrun `terraform init -reconfigure`, then `terraform plan` and expect no changes.")
+			}
 		} else {
 			a.ui.Info("That was a rehearsal: Terraform Cloud is unchanged and still the source of truth.")
 			a.ui.Hint("When you cut over for real, run it again with --lock.")
@@ -420,6 +422,9 @@ func (e *exportFlags) command() string {
 	}
 	if e.opts.Lock {
 		args = append(args, "--lock")
+	}
+	if e.opts.DryRun {
+		args = append(args, "--dry-run")
 	}
 	for i, arg := range args {
 		args[i] = shellQuote(arg)

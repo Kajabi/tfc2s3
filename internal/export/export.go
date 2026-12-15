@@ -146,6 +146,8 @@ type Exporter struct {
 	TFC   *tfc.Client
 	Store store.Store
 	Opts  Options
+	// Started, when set, is called as work on each workspace begins.
+	Started func(workspace string)
 	// Progress, when set, is called as each workspace finishes.
 	Progress func(Result)
 }
@@ -171,6 +173,11 @@ func (e *Exporter) Run(ctx context.Context, wss []tfc.Workspace) ([]Result, erro
 		go func(i int, w tfc.Workspace) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			if e.Started != nil {
+				mu.Lock()
+				e.Started(w.Name)
+				mu.Unlock()
+			}
 			r := e.one(ctx, w, keys[w.ID])
 			results[i] = r
 			if e.Progress != nil {

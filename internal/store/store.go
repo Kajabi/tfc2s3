@@ -264,11 +264,13 @@ func Open(ctx context.Context, dest string, opts S3Options) (Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	c, _, err := client(ctx, bucket, opts)
+	c, region, err := client(ctx, bucket, opts)
 	if err != nil {
 		return nil, err
 	}
-	return NewS3(c, bucket, prefix, opts), nil
+	s := NewS3(c, bucket, prefix, opts)
+	s.region = region
+	return s, nil
 }
 
 // S3 stores state files in a bucket.
@@ -276,8 +278,12 @@ type S3 struct {
 	client *s3.Client
 	bucket string
 	prefix string
+	region string
 	opts   S3Options
 }
+
+// Region is the bucket's region, or "" when it is not known.
+func (s *S3) Region() string { return s.region }
 
 // NewS3 returns a store writing to bucket under prefix.
 func NewS3(client *s3.Client, bucket, prefix string, opts S3Options) *S3 {

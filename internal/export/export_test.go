@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -194,5 +195,30 @@ func TestKeys(t *testing.T) {
 	}
 	if _, err := Keys("{{.Workspace}}/", "acme", wss); err == nil {
 		t.Errorf("a key ending in / should be refused")
+	}
+}
+
+func TestRetriesAndStartsAreReported(t *testing.T) {
+	f := tfctest.New(t)
+	c := newClient(t, f)
+	var mu sync.Mutex
+	var reasons, started []string
+	c.OnRetry = func(_ time.Duration, reason string) {
+		mu.Lock()
+		reasons = append(reasons, reason)
+		mu.Unlock()
+	}
+	f.SetThrottle(2)
+	e := &Exporter{TFC: c, Store: store.Dir(t.TempDir()), Opts: Options{Org: "acme"}}
+	e.Started = func(name string) { started = append(started, name) }
+	results, err := e.Run(context.Background(), []tfc.Workspace{{ID: "ws-2", Name: "app-prod"}})
+	if err != nil || results[0].Status != StatusExported {
+		t.Fatalf("export through a rate limit failed: %v %+v", err, results)
+	}
+	if len(reasons) != 2 || reasons[0] != "rate limited" {
+		t.Errorf("retries reported as %q, want two of \"rate limited\"", reasons)
+	}
+	if len(started) != 1 || started[0] != "app-prod" {
+		t.Errorf("started = %q", started)
 	}
 }

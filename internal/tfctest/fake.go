@@ -15,9 +15,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Workspace is one workspace the fake serves.
@@ -46,6 +48,23 @@ type Server struct {
 	serialOverride map[string]int
 	workspaces     []Workspace
 	pageSize       int
+	latency        time.Duration
+	// retryAfter is the Retry-After of a rate-limited answer, in seconds.
+	retryAfter string
+}
+
+// SetRetryAfter sets how long a rate-limited caller is told to wait.
+func (f *Server) SetRetryAfter(seconds int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.retryAfter = strconv.Itoa(seconds)
+}
+
+// SetLatency makes every download take at least d, as a real one would.
+func (f *Server) SetLatency(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.latency = d
 }
 
 // SetThrottle makes the next n authenticated requests fail with 429.
@@ -131,7 +150,7 @@ func NewDemo(addr string) (*Server, error) {
 }
 
 func newServer(wss []Workspace, pageSize int) *Server {
-	return &Server{locked: map[string]bool{}, serialOverride: map[string]int{}, workspaces: wss, pageSize: pageSize}
+	return &Server{retryAfter: "0", locked: map[string]bool{}, serialOverride: map[string]int{}, workspaces: wss, pageSize: pageSize}
 }
 
 // stateVersionID names the state version of a workspace at a serial. The
@@ -162,7 +181,7 @@ func (f *Server) handler() http.Handler {
 			}
 			f.mu.Unlock()
 			if throttled {
-				w.Header().Set("Retry-After", "0")
+				w.Header().Set("Retry-After", f.retryAfter)
 				http.Error(w, "slow down", http.StatusTooManyRequests)
 				return
 			}
@@ -289,7 +308,9 @@ func (f *Server) handler() http.Handler {
 				if o, ok := f.serialOverride[id]; ok {
 					serial = o
 				}
+				latency := f.latency
 				f.mu.Unlock()
+				time.Sleep(latency)
 				fmt.Fprintf(w, `{"version":4,"terraform_version":"1.7.5","serial":%d,"lineage":"lineage-%s","resources":[]}`, serial, id)
 				return
 			}
