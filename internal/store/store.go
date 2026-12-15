@@ -5,17 +5,22 @@ package store
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 )
 
 // Store is a destination for state files.
@@ -27,7 +32,7 @@ type Store interface {
 	Location(key string) string
 }
 
-// S3Options configure server-side encryption for an S3 destination.
+// S3Options say how to reach and write to an S3 destination.
 type S3Options struct {
 	// SSE is "", "AES256" or "aws:kms". Empty leaves it to the bucket's
 	// default encryption.
@@ -35,43 +40,203 @@ type S3Options struct {
 	// KMSKeyID is the key to use with aws:kms. Empty uses the bucket's
 	// default key.
 	KMSKeyID string
-	// Region overrides the region from the AWS configuration chain.
+	// Region overrides the bucket's region, which is otherwise detected.
 	Region string
+	// Profile selects a named profile from the AWS configuration files.
+	Profile string
+	// AccessKeyID, SecretAccessKey and SessionToken are explicit
+	// credentials. They take precedence over the credential chain and
+	// are never written anywhere.
+	AccessKeyID, SecretAccessKey, SessionToken string
+}
+
+// ErrNoCredentials means the AWS credential chain produced nothing usable.
+var ErrNoCredentials = errors.New("no usable AWS credentials")
+
+// IsS3 reports whether dest names an S3 destination.
+func IsS3(dest string) bool { return strings.HasPrefix(dest, "s3://") }
+
+// ParseS3 splits "s3://bucket[/prefix]".
+func ParseS3(dest string) (bucket, prefix string, err error) {
+	u, perr := url.Parse(dest)
+	if perr != nil || u.Scheme != "s3" || u.Host == "" {
+		return "", "", fmt.Errorf("invalid S3 destination %q: expected s3://bucket[/prefix]", dest)
+	}
+	return u.Host, strings.Trim(u.Path, "/"), nil
+}
+
+// Validate checks that dest is a destination this tool can write to,
+// without touching the network.
+func Validate(dest string) error {
+	switch {
+	case strings.TrimSpace(dest) == "":
+		return errors.New("a destination is required: s3://bucket[/prefix] or a local directory")
+	case IsS3(dest):
+		_, _, err := ParseS3(dest)
+		return err
+	case strings.Contains(dest, "://"):
+		return fmt.Errorf("unsupported destination %q: use s3://bucket[/prefix] or a local directory", dest)
+	}
+	return nil
+}
+
+func (o *S3Options) normalize() error {
+	switch o.SSE {
+	case "", "AES256", "aws:kms":
+	default:
+		return fmt.Errorf("invalid --sse %q: expected AES256 or aws:kms", o.SSE)
+	}
+	if o.KMSKeyID != "" && o.SSE == "AES256" {
+		return errors.New("--kms-key-id needs --sse aws:kms")
+	}
+	if o.KMSKeyID != "" {
+		o.SSE = "aws:kms"
+	}
+	return nil
+}
+
+func loadConfig(ctx context.Context, opts S3Options) (aws.Config, error) {
+	var loadOpts []func(*config.LoadOptions) error
+	if opts.Region != "" {
+		loadOpts = append(loadOpts, config.WithRegion(opts.Region))
+	}
+	if opts.Profile != "" {
+		loadOpts = append(loadOpts, config.WithSharedConfigProfile(opts.Profile))
+	}
+	if opts.AccessKeyID != "" {
+		loadOpts = append(loadOpts, config.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(opts.AccessKeyID, opts.SecretAccessKey, opts.SessionToken)))
+	}
+	cfg, err := config.LoadDefaultConfig(ctx, loadOpts...)
+	if err != nil {
+		return cfg, fmt.Errorf("loading AWS configuration: %w", err)
+	}
+	if cfg.Region == "" {
+		cfg.Region = "us-east-1"
+	}
+	return cfg, nil
+}
+
+// Identity is who the AWS credentials belong to.
+type Identity struct {
+	Account string
+	ARN     string
+}
+
+// WhoAmI resolves the AWS credentials opts select and asks AWS whose they
+// are. It returns ErrNoCredentials when there are none to use.
+func WhoAmI(ctx context.Context, opts S3Options) (Identity, error) {
+	cfg, err := loadConfig(ctx, opts)
+	if err != nil {
+		return Identity{}, fmt.Errorf("%w: %v", ErrNoCredentials, err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if _, err := cfg.Credentials.Retrieve(ctx); err != nil {
+		return Identity{}, fmt.Errorf("%w: %v", ErrNoCredentials, err)
+	}
+	out, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if err != nil {
+		return Identity{}, fmt.Errorf("%w: AWS rejected them: %v", ErrNoCredentials, err)
+	}
+	return Identity{Account: aws.ToString(out.Account), ARN: aws.ToString(out.Arn)}, nil
+}
+
+// BucketInfo is what CheckBucket learns about a bucket.
+type BucketInfo struct {
+	Region string
+	// Versioning is "Enabled", "Suspended", or "" when it was never on.
+	// It is "unknown" when the credentials may not read the setting.
+	Versioning string
+}
+
+// regionOf asks S3 which region a bucket lives in. S3 answers this for any
+// existing bucket without credentials. Tests replace it.
+var regionOf = func(ctx context.Context, bucket string) string {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://s3.amazonaws.com/"+url.PathEscape(bucket), nil)
+	if err != nil {
+		return ""
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	resp.Body.Close()
+	return resp.Header.Get("x-amz-bucket-region")
+}
+
+// client returns an S3 client for bucket, in the bucket's own region
+// unless opts names one.
+func client(ctx context.Context, bucket string, opts S3Options) (*s3.Client, string, error) {
+	cfg, err := loadConfig(ctx, opts)
+	if err != nil {
+		return nil, "", err
+	}
+	if opts.Region == "" && os.Getenv("AWS_ENDPOINT_URL") == "" && os.Getenv("AWS_ENDPOINT_URL_S3") == "" {
+		if r := regionOf(ctx, bucket); r != "" {
+			cfg.Region = r
+		}
+	}
+	return s3.NewFromConfig(cfg), cfg.Region, nil
+}
+
+// CheckBucket confirms the bucket of an S3 destination exists and is
+// reachable with the credentials opts select, and reports its versioning.
+func CheckBucket(ctx context.Context, dest string, opts S3Options) (BucketInfo, error) {
+	bucket, _, err := ParseS3(dest)
+	if err != nil {
+		return BucketInfo{}, err
+	}
+	c, region, err := client(ctx, bucket, opts)
+	if err != nil {
+		return BucketInfo{}, err
+	}
+	info := BucketInfo{Region: region}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if _, err := c.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)}); err != nil {
+		var nf *types.NotFound
+		switch {
+		case errors.As(err, &nf), strings.Contains(err.Error(), "StatusCode: 404"):
+			return info, fmt.Errorf("bucket %s does not exist", bucket)
+		case strings.Contains(err.Error(), "StatusCode: 403"):
+			return info, fmt.Errorf("these AWS credentials are not allowed to use bucket %s", bucket)
+		}
+		return info, fmt.Errorf("cannot reach bucket %s: %w", bucket, err)
+	}
+	v, err := c.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		info.Versioning = "unknown"
+		return info, nil
+	}
+	info.Versioning = string(v.Status)
+	return info, nil
 }
 
 // Open returns the store for dest: "s3://bucket[/prefix]" or a local
 // directory path.
 func Open(ctx context.Context, dest string, opts S3Options) (Store, error) {
-	if !strings.HasPrefix(dest, "s3://") {
-		if strings.Contains(dest, "://") {
-			return nil, fmt.Errorf("unsupported destination %q: use s3://bucket/prefix or a local directory", dest)
-		}
+	if err := Validate(dest); err != nil {
+		return nil, err
+	}
+	if !IsS3(dest) {
 		return Dir(dest), nil
 	}
-	u, err := url.Parse(dest)
-	if err != nil || u.Host == "" {
-		return nil, fmt.Errorf("invalid S3 destination %q: expected s3://bucket[/prefix]", dest)
+	if err := opts.normalize(); err != nil {
+		return nil, err
 	}
-	switch opts.SSE {
-	case "", "AES256", "aws:kms":
-	default:
-		return nil, fmt.Errorf("invalid --sse %q: expected AES256 or aws:kms", opts.SSE)
-	}
-	if opts.KMSKeyID != "" && opts.SSE == "AES256" {
-		return nil, fmt.Errorf("--kms-key-id needs --sse aws:kms")
-	}
-	if opts.KMSKeyID != "" {
-		opts.SSE = "aws:kms"
-	}
-	var loadOpts []func(*config.LoadOptions) error
-	if opts.Region != "" {
-		loadOpts = append(loadOpts, config.WithRegion(opts.Region))
-	}
-	cfg, err := config.LoadDefaultConfig(ctx, loadOpts...)
+	bucket, prefix, err := ParseS3(dest)
 	if err != nil {
-		return nil, fmt.Errorf("loading AWS configuration: %w", err)
+		return nil, err
 	}
-	return NewS3(s3.NewFromConfig(cfg), u.Host, u.Path, opts), nil
+	c, _, err := client(ctx, bucket, opts)
+	if err != nil {
+		return nil, err
+	}
+	return NewS3(c, bucket, prefix, opts), nil
 }
 
 // S3 stores state files in a bucket.
@@ -148,4 +313,49 @@ func (d Dir) Put(_ context.Context, key string, body []byte, _ map[string]string
 
 func (d Dir) Location(key string) string {
 	return filepath.Join(string(d), filepath.FromSlash(path.Clean("/" + key)[1:]))
+}
+
+// Profiles lists the named profiles in the AWS configuration files.
+func Profiles() []string {
+	home, _ := os.UserHomeDir()
+	files := []struct {
+		path   string
+		prefix bool // sections are written "[profile name]"
+	}{
+		{firstNonEmpty(os.Getenv("AWS_CONFIG_FILE"), filepath.Join(home, ".aws", "config")), true},
+		{firstNonEmpty(os.Getenv("AWS_SHARED_CREDENTIALS_FILE"), filepath.Join(home, ".aws", "credentials")), false},
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, f := range files {
+		data, err := os.ReadFile(f.path)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "[") || !strings.HasSuffix(line, "]") {
+				continue
+			}
+			name := strings.TrimSpace(line[1 : len(line)-1])
+			if f.prefix {
+				if name != "default" && !strings.HasPrefix(name, "profile ") {
+					continue // sso-session and services sections
+				}
+				name = strings.TrimSpace(strings.TrimPrefix(name, "profile "))
+			}
+			if name != "" && !seen[name] {
+				seen[name] = true
+				out = append(out, name)
+			}
+		}
+	}
+	return out
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }

@@ -1,0 +1,354 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Kajabi/tfc2s3/internal/store"
+	"github.com/Kajabi/tfc2s3/internal/tfctest"
+	"github.com/Kajabi/tfc2s3/internal/ui"
+)
+
+// script is a Prompter that answers from a list, matched by a fragment of
+// the question's title, and fails the test on a question it has no answer
+// for.
+type script struct {
+	t       *testing.T
+	answers []answer
+	asked   []string
+}
+
+type answer struct {
+	title string
+	value any
+}
+
+func (s *script) next(title string) any {
+	s.t.Helper()
+	s.asked = append(s.asked, title)
+	for i, a := range s.answers {
+		if strings.Contains(title, a.title) {
+			s.answers = append(s.answers[:i], s.answers[i+1:]...)
+			return a.value
+		}
+	}
+	s.t.Fatalf("unexpected question %q", title)
+	return nil
+}
+
+func (s *script) text(title string, validate func(string) error) (string, error) {
+	s.t.Helper()
+	v := s.next(title).(string)
+	if validate != nil {
+		if err := validate(v); err != nil {
+			s.t.Fatalf("answer %q to %q fails validation: %v", v, title, err)
+		}
+	}
+	return v, nil
+}
+
+func (s *script) Input(title, _, _, _ string, validate func(string) error) (string, error) {
+	return s.text(title, validate)
+}
+func (s *script) Secret(title, _ string, validate func(string) error) (string, error) {
+	return s.text(title, validate)
+}
+func (s *script) Select(title, _ string, options []ui.Option, _ string) (string, error) {
+	s.t.Helper()
+	v := s.next(title).(string)
+	for _, o := range options {
+		if o.Value == v {
+			return v, nil
+		}
+	}
+	s.t.Fatalf("answer %q is not an option of %q: %v", v, title, options)
+	return "", nil
+}
+func (s *script) MultiSelect(title, _ string, _ []ui.Option) ([]string, error) {
+	return s.next(title).([]string), nil
+}
+func (s *script) Confirm(title, _ string, _ bool) (bool, error) {
+	return s.next(title).(bool), nil
+}
+
+type harness struct {
+	*app
+	out, errOut *bytes.Buffer
+	script      *script
+	home        string
+}
+
+// newHarness returns an app wired to buffers and a scripted prompter, with
+// an empty home directory and no credentials in the environment.
+func newHarness(t *testing.T, answers ...answer) *harness {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, k := range []string{"TFE_TOKEN", "TF_CLI_CONFIG_FILE", "TF_CLOUD_ORGANIZATION", "TF_CLOUD_HOSTNAME", "CI"} {
+		t.Setenv(k, "")
+	}
+	h := &harness{out: &bytes.Buffer{}, errOut: &bytes.Buffer{}, home: home}
+	h.script = &script{t: t, answers: answers}
+	h.app = newApp(strings.NewReader(""), h.out, h.errOut)
+	h.app.prompt = h.script
+	h.app.terminal = true
+	h.app.whoAmI = func(context.Context, store.S3Options) (store.Identity, error) {
+		t.Fatal("AWS was contacted unexpectedly")
+		return store.Identity{}, nil
+	}
+	return h
+}
+
+func (h *harness) mustRun(t *testing.T, want int, args ...string) {
+	t.Helper()
+	if got := h.run(context.Background(), args); got != want {
+		t.Fatalf("exit %d, want %d\nstderr:\n%s", got, want, h.errOut)
+	}
+	if len(h.script.answers) != 0 {
+		t.Errorf("questions never asked: %+v\nasked: %q", h.script.answers, h.script.asked)
+	}
+}
+
+func saveToken(t *testing.T, home, host string) {
+	t.Helper()
+	dir := filepath.Join(home, ".terraform.d")
+	os.MkdirAll(dir, 0o700)
+	body, _ := json.Marshal(map[string]any{"credentials": map[string]any{host: map[string]string{"token": tfctest.Token}}})
+	if err := os.WriteFile(filepath.Join(dir, "credentials.tfrc.json"), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWizardAsksForEverythingMissing(t *testing.T) {
+	f := tfctest.New(t)
+	dest := filepath.Join(t.TempDir(), "out")
+	h := newHarness(t,
+		answer{"API token", "a-mistyped-token"},
+		answer{"API token", tfctest.Token},
+		answer{"Save this token", true},
+		answer{"Which workspaces", "pick"},
+		answer{"Pick workspaces", []string{"app-prod", "app-dev"}},
+		answer{"Where should the state go", dest},
+		answer{"How should the files be named", "default"},
+		answer{"earlier state version", false},
+		answer{"rehearsal or the real cutover", "rehearsal"},
+		answer{"Ready?", "dry"},
+		answer{"for real now", true},
+	)
+	h.mustRun(t, 0, "wizard", "--hostname", f.URL)
+
+	stderr := h.errOut.String()
+	for _, want := range []string{
+		"No Terraform Cloud token found",
+		"rejected that token",
+		"Signed in to",
+		"ada",
+		"Organization", // the only organization is chosen without asking
+		"would be copied",
+		"2 workspaces: 2 copied",
+		"rehearsal",
+		"tfc2s3 export --org acme --hostname " + f.URL + " --workspace app-prod,app-dev --to " + dest,
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("output is missing %q\n%s", want, stderr)
+		}
+	}
+	if strings.Contains(stderr, tfctest.Token) || strings.Contains(stderr, "a-mistyped-token") {
+		t.Errorf("a token was printed:\n%s", stderr)
+	}
+	if h.out.Len() != 0 {
+		t.Errorf("the walk-through wrote to stdout: %s", h.out)
+	}
+
+	for _, p := range []string{"app-dev/terraform.tfstate", "app-prod/terraform.tfstate"} {
+		if _, err := os.Stat(filepath.Join(dest, p)); err != nil {
+			t.Errorf("missing %s: %v", p, err)
+		}
+	}
+	if len(f.Locked()) != 0 {
+		t.Errorf("a rehearsal locked workspaces: %v", f.Locked())
+	}
+
+	// The token was saved where `terraform login` keeps it, owner-only.
+	creds := filepath.Join(h.home, ".terraform.d", "credentials.tfrc.json")
+	fi, err := os.Stat(creds)
+	if err != nil {
+		t.Fatalf("token not saved: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("credentials file mode %v, want 0600", fi.Mode().Perm())
+	}
+	if body, _ := os.ReadFile(creds); !strings.Contains(string(body), tfctest.Token) {
+		t.Errorf("credentials file does not hold the token: %s", body)
+	}
+}
+
+func TestWizardSignsInToAWSAndWarnsAboutVersioning(t *testing.T) {
+	f := tfctest.New(t)
+	local := t.TempDir()
+	h := newHarness(t,
+		answer{"Which workspaces", "tag"},
+		answer{"Which tag", "env:prod"},
+		answer{"Where should the state go", "s3://first-bucket/tfc"},
+		answer{"How should tfc2s3 sign in to AWS", "profile"},
+		answer{"Which profile", "prod-admin"},
+		answer{"Use this bucket anyway", false}, // versioning is off: go back
+		answer{"Where should the state go", "s3://good-bucket"},
+		answer{"How should the files be named", "custom"},
+		answer{"Key template", "env:/{{.Workspace}}/app/terraform.tfstate"},
+		answer{"earlier state version", true},
+		answer{"rehearsal or the real cutover", "cutover"},
+		answer{"Ready?", "copy"},
+	)
+	saveToken(t, h.home, f.URL)
+	h.profiles = func() []string { return []string{"dev-admin", "prod-admin"} }
+	h.whoAmI = func(_ context.Context, o store.S3Options) (store.Identity, error) {
+		if o.Profile != "prod-admin" {
+			return store.Identity{}, fmt.Errorf("%w: failed to refresh cached SSO token", store.ErrNoCredentials)
+		}
+		return store.Identity{Account: "123456789012", ARN: "arn:aws:sts::123456789012:assumed-role/Admin/ada"}, nil
+	}
+	h.checkBucket = func(_ context.Context, dest string, _ store.S3Options) (store.BucketInfo, error) {
+		if strings.Contains(dest, "first-bucket") {
+			return store.BucketInfo{Region: "us-east-1", Versioning: ""}, nil
+		}
+		return store.BucketInfo{Region: "us-west-2", Versioning: "Enabled"}, nil
+	}
+	h.openStore = func(_ context.Context, dest string, o store.S3Options) (store.Store, error) {
+		if dest != "s3://good-bucket" || o.Profile != "prod-admin" {
+			t.Errorf("store opened with %q and profile %q", dest, o.Profile)
+		}
+		return store.Dir(local), nil
+	}
+	h.mustRun(t, 0, "wizard", "--hostname", f.URL, "--org", "acme")
+
+	stderr := h.errOut.String()
+	for _, want := range []string{
+		"SSO session has expired",
+		"AWS account 123456789012",
+		"Versioning is off",
+		"versioning is on",
+		"1 workspaces: 1 copied",
+		"locked",
+		"--tag env:prod --to s3://good-bucket --key 'env:/{{.Workspace}}/app/terraform.tfstate' --profile prod-admin --history --lock",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("output is missing %q\n%s", want, stderr)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(local, "env:", "app-prod", "app", "terraform.tfstate")); err != nil {
+		t.Errorf("state not written at the custom key: %v", err)
+	}
+	if !f.Locked()["ws-2"] || f.Locked()["ws-1"] {
+		t.Errorf("cutover should lock only the selected workspace, locked: %v", f.Locked())
+	}
+}
+
+func TestExportNeverAsksWithoutATerminal(t *testing.T) {
+	f := tfctest.New(t)
+	for _, tc := range []struct {
+		name     string
+		terminal bool
+		args     []string
+	}{
+		{"piped", false, nil},
+		{"--no-input", true, []string{"--no-input"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t) // no answers: any question fails the test
+			h.terminal = tc.terminal
+			args := append([]string{"export", "--hostname", f.URL, "--org", "acme", "--to", t.TempDir()}, tc.args...)
+			h.mustRun(t, 1, args...)
+			if !strings.Contains(h.errOut.String(), "terraform login") {
+				t.Errorf("error should say how to sign in:\n%s", h.errOut)
+			}
+
+			saveToken(t, h.home, f.URL)
+			h.errOut.Reset()
+			h.mustRun(t, 2, "export", "--hostname", f.URL, "--org", "acme", "--no-input")
+			if !strings.Contains(h.errOut.String(), "--to is required") {
+				t.Errorf("missing --to should be a usage error:\n%s", h.errOut)
+			}
+		})
+	}
+}
+
+func TestExportJSONKeepsStdoutClean(t *testing.T) {
+	f := tfctest.New(t)
+	h := newHarness(t)
+	saveToken(t, h.home, f.URL)
+	h.mustRun(t, 0, "export", "--hostname", f.URL, "--org", "acme", "--to", t.TempDir(), "--json")
+	var results []map[string]any
+	if err := json.Unmarshal(h.out.Bytes(), &results); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, h.out)
+	}
+	if len(results) != 3 {
+		t.Errorf("got %d results, want 3", len(results))
+	}
+}
+
+func TestExportReportsAWSProblemWithoutATerminal(t *testing.T) {
+	f := tfctest.New(t)
+	h := newHarness(t)
+	h.terminal = false
+	saveToken(t, h.home, f.URL)
+	h.whoAmI = func(context.Context, store.S3Options) (store.Identity, error) {
+		return store.Identity{}, fmt.Errorf("%w: nothing found", store.ErrNoCredentials)
+	}
+	h.mustRun(t, 1, "export", "--hostname", f.URL, "--org", "acme", "--to", "s3://bucket")
+	if !strings.Contains(h.errOut.String(), "No usable AWS credentials") {
+		t.Errorf("expected an AWS credentials error:\n%s", h.errOut)
+	}
+}
+
+func TestCancelExitsQuietly(t *testing.T) {
+	f := tfctest.New(t)
+	h := newHarness(t)
+	h.prompt = cancelling{}
+	if got := h.run(context.Background(), []string{"wizard", "--hostname", f.URL}); got != 130 {
+		t.Fatalf("exit %d, want 130\n%s", got, h.errOut)
+	}
+	if !strings.Contains(h.errOut.String(), "Cancelled") {
+		t.Errorf("expected a cancellation notice:\n%s", h.errOut)
+	}
+}
+
+type cancelling struct{}
+
+func (cancelling) Input(string, string, string, string, func(string) error) (string, error) {
+	return "", ui.ErrAborted
+}
+func (cancelling) Secret(string, string, func(string) error) (string, error) {
+	return "", ui.ErrAborted
+}
+func (cancelling) Select(string, string, []ui.Option, string) (string, error) {
+	return "", ui.ErrAborted
+}
+func (cancelling) MultiSelect(string, string, []ui.Option) ([]string, error) {
+	return nil, ui.ErrAborted
+}
+func (cancelling) Confirm(string, string, bool) (bool, error) { return false, ui.ErrAborted }
+
+func TestShellQuote(t *testing.T) {
+	for in, want := range map[string]string{
+		"s3://bucket/prefix":    "s3://bucket/prefix",
+		"{{.Workspace}}/x":      "'{{.Workspace}}/x'",
+		"it's":                  `'it'\''s'`,
+		"":                      "''",
+		"app-prod,app-dev":      "app-prod,app-dev",
+		"name with spaces":      "'name with spaces'",
+		"$(rm -rf /)":           "'$(rm -rf /)'",
+		"env:/a/b":              "env:/a/b",
+		"arn:aws:kms:us:1:k/id": "arn:aws:kms:us:1:k/id",
+	} {
+		if got := shellQuote(in); got != want {
+			t.Errorf("shellQuote(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
