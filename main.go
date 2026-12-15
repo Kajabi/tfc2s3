@@ -282,8 +282,8 @@ func (a *app) askToken(ctx context.Context, c *common) (*tfc.Client, error) {
 				a.ui.Warn("Could not save the token: %v", err)
 			} else {
 				a.ui.OK("Saved to %s", path)
-				if os.Getenv("TFE_TOKEN") != "" {
-					a.ui.Hint("TFE_TOKEN is set in your shell and takes precedence over the saved token. Unset it or update it.")
+				if env := tfc.TokenEnv(c.hostname); env != "" {
+					a.ui.Hint("%s is set in your shell and takes precedence over the saved token. Unset it or update it.", env)
 				}
 			}
 		} else {
@@ -356,12 +356,25 @@ func (a *app) ensureAWS(ctx context.Context, c *common, opts *store.S3Options) (
 		})
 		return id, err
 	}
-	id, err := check()
-	if err == nil {
-		return id, nil
+	// unconfirmed handles credentials that exist but that STS would not
+	// identify. They may still be allowed to write to the bucket, so this
+	// is a warning, never a stop.
+	unconfirmed := func(err error) (store.Identity, error) {
+		a.ui.Warn("Could not confirm which AWS account these credentials belong to; continuing.")
+		a.ui.Hint("%s", cause(err))
+		return store.Identity{}, nil
 	}
-	if !errors.Is(err, store.ErrNoCredentials) || !a.canAsk(c) {
-		return id, fmt.Errorf("%s\n    Sign in first (for example `aws sso login`), or pass --profile", awsProblem(err, opts.Profile))
+	id, err := check()
+	switch {
+	case err == nil:
+		return id, nil
+	case errors.Is(err, store.ErrIdentity):
+		return unconfirmed(err)
+	case !errors.Is(err, store.ErrNoCredentials):
+		return id, err
+	case !a.canAsk(c):
+		return id, fmt.Errorf("%s\n    Sign in first (for example `aws sso login`), or pass --profile.\n    Cause: %s",
+			awsProblem(err, opts.Profile), cause(err))
 	}
 	for {
 		a.ui.Warn("%s", awsProblem(err, opts.Profile))
@@ -413,13 +426,30 @@ func (a *app) ensureAWS(ctx context.Context, c *common, opts *store.S3Options) (
 			a.ui.Code("export AWS_PROFILE=<name>")
 			return id, ui.ErrAborted
 		}
-		if id, err = check(); err == nil {
+		id, err = check()
+		switch {
+		case err == nil:
 			return id, nil
-		}
-		if !errors.Is(err, store.ErrNoCredentials) {
+		case errors.Is(err, store.ErrIdentity):
+			return unconfirmed(err)
+		case !errors.Is(err, store.ErrNoCredentials):
 			return id, err
 		}
 	}
+}
+
+// cause is the underlying error text, without the sentinel prefix and
+// kept to one readable line.
+func cause(err error) string {
+	msg := err.Error()
+	for _, sentinel := range []error{store.ErrNoCredentials, store.ErrIdentity} {
+		msg = strings.TrimPrefix(msg, sentinel.Error()+": ")
+	}
+	msg = strings.Join(strings.Fields(msg), " ")
+	if len(msg) > 300 {
+		msg = msg[:300] + "…"
+	}
+	return msg
 }
 
 // awsProblem turns the SDK's error into one sentence a person can act on.
@@ -436,8 +466,6 @@ func awsProblem(err error, profile string) string {
 			login += " --profile " + profile
 		}
 		return "Your AWS SSO session" + named + " has expired. Run `" + login + "` to renew it."
-	case strings.Contains(msg, "rejected"):
-		return "AWS rejected the credentials" + named + ". They may be expired or mistyped."
 	case strings.Contains(msg, "failed to get shared config profile"):
 		return "AWS profile " + profile + " does not exist."
 	}

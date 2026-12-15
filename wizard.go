@@ -276,7 +276,9 @@ func (a *app) pickDestination(ctx context.Context, e *exportFlags) error {
 		if err != nil {
 			return err
 		}
-		a.ui.OK("AWS account %s  %s", a.ui.Bold(id.Account), a.ui.Dim(id.ARN))
+		if id.Account != "" {
+			a.ui.OK("AWS account %s  %s", a.ui.Bold(id.Account), a.ui.Dim(id.ARN))
+		}
 
 		var info store.BucketInfo
 		err = a.ui.Do("Checking the bucket…", func() (e2 error) {
@@ -285,6 +287,8 @@ func (a *app) pickDestination(ctx context.Context, e *exportFlags) error {
 		})
 		retry := false
 		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
 		case err != nil:
 			a.ui.Fail("%v", err)
 			next, perr := a.prompt.Select("What would you like to do?", "", []ui.Option{

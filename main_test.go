@@ -352,3 +352,41 @@ func TestShellQuote(t *testing.T) {
 		}
 	}
 }
+
+// Credentials that S3 accepts but STS will not identify must not stop a
+// scripted export: the upload itself is the real test.
+func TestExportContinuesWhenIdentityIsUnconfirmed(t *testing.T) {
+	f := tfctest.New(t)
+	h := newHarness(t)
+	h.terminal = false
+	saveToken(t, h.home, f.URL)
+	local := t.TempDir()
+	h.whoAmI = func(context.Context, store.S3Options) (store.Identity, error) {
+		return store.Identity{}, fmt.Errorf("%w: dial tcp: i/o timeout", store.ErrIdentity)
+	}
+	h.openStore = func(context.Context, string, store.S3Options) (store.Store, error) {
+		return store.Dir(local), nil
+	}
+	h.mustRun(t, 0, "export", "--hostname", f.URL, "--org", "acme", "--to", "s3://bucket")
+	stderr := h.errOut.String()
+	if !strings.Contains(stderr, "Could not confirm") || !strings.Contains(stderr, "i/o timeout") {
+		t.Errorf("expected a warning that names the cause:\n%s", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(local, "app-prod", "terraform.tfstate")); err != nil {
+		t.Errorf("export should have gone ahead: %v", err)
+	}
+}
+
+func TestMissingAWSCredentialsErrorKeepsTheCause(t *testing.T) {
+	f := tfctest.New(t)
+	h := newHarness(t)
+	h.terminal = false
+	saveToken(t, h.home, f.URL)
+	h.whoAmI = func(context.Context, store.S3Options) (store.Identity, error) {
+		return store.Identity{}, fmt.Errorf("%w: invalid configuration file ~/.aws/config line 3", store.ErrNoCredentials)
+	}
+	h.mustRun(t, 1, "export", "--hostname", f.URL, "--org", "acme", "--to", "s3://bucket")
+	if !strings.Contains(h.errOut.String(), "invalid configuration file") {
+		t.Errorf("the underlying cause was dropped:\n%s", h.errOut)
+	}
+}

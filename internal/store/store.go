@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -52,6 +53,11 @@ type S3Options struct {
 
 // ErrNoCredentials means the AWS credential chain produced nothing usable.
 var ErrNoCredentials = errors.New("no usable AWS credentials")
+
+// ErrIdentity means credentials were found but AWS would not say whose
+// they are: STS rejected them, or could not be reached. They may still be
+// able to write to S3.
+var ErrIdentity = errors.New("could not confirm the AWS identity")
 
 // IsS3 reports whether dest names an S3 destination.
 func IsS3(dest string) bool { return strings.HasPrefix(dest, "s3://") }
@@ -124,20 +130,27 @@ type Identity struct {
 }
 
 // WhoAmI resolves the AWS credentials opts select and asks AWS whose they
-// are. It returns ErrNoCredentials when there are none to use.
+// are. It returns ErrNoCredentials when there are none to use, and
+// ErrIdentity when there are but STS would not identify them.
 func WhoAmI(ctx context.Context, opts S3Options) (Identity, error) {
 	cfg, err := loadConfig(ctx, opts)
 	if err != nil {
-		return Identity{}, fmt.Errorf("%w: %v", ErrNoCredentials, err)
+		return Identity{}, fmt.Errorf("%w: %w", ErrNoCredentials, err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	if _, err := cfg.Credentials.Retrieve(ctx); err != nil {
-		return Identity{}, fmt.Errorf("%w: %v", ErrNoCredentials, err)
+	if _, err := cfg.Credentials.Retrieve(cctx); err != nil {
+		if ctx.Err() != nil {
+			return Identity{}, ctx.Err()
+		}
+		return Identity{}, fmt.Errorf("%w: %w", ErrNoCredentials, err)
 	}
-	out, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	out, err := sts.NewFromConfig(cfg).GetCallerIdentity(cctx, &sts.GetCallerIdentityInput{})
 	if err != nil {
-		return Identity{}, fmt.Errorf("%w: AWS rejected them: %v", ErrNoCredentials, err)
+		if ctx.Err() != nil {
+			return Identity{}, ctx.Err()
+		}
+		return Identity{}, fmt.Errorf("%w: %w", ErrIdentity, err)
 	}
 	return Identity{Account: aws.ToString(out.Account), ARN: aws.ToString(out.Arn)}, nil
 }
@@ -153,7 +166,7 @@ type BucketInfo struct {
 // regionOf asks S3 which region a bucket lives in. S3 answers this for any
 // existing bucket without credentials. Tests replace it.
 var regionOf = func(ctx context.Context, bucket string) string {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://s3.amazonaws.com/"+url.PathEscape(bucket), nil)
 	if err != nil {
@@ -168,6 +181,21 @@ var regionOf = func(ctx context.Context, bucket string) string {
 	return resp.Header.Get("x-amz-bucket-region")
 }
 
+// regions remembers each bucket's detected region, including a failed
+// lookup, so that a slow network costs one short wait per run at most.
+var regions sync.Map
+
+func detectRegion(ctx context.Context, bucket string) string {
+	if r, ok := regions.Load(bucket); ok {
+		return r.(string)
+	}
+	r := regionOf(ctx, bucket)
+	if ctx.Err() == nil {
+		regions.Store(bucket, r)
+	}
+	return r
+}
+
 // client returns an S3 client for bucket, in the bucket's own region
 // unless opts names one.
 func client(ctx context.Context, bucket string, opts S3Options) (*s3.Client, string, error) {
@@ -176,7 +204,7 @@ func client(ctx context.Context, bucket string, opts S3Options) (*s3.Client, str
 		return nil, "", err
 	}
 	if opts.Region == "" && os.Getenv("AWS_ENDPOINT_URL") == "" && os.Getenv("AWS_ENDPOINT_URL_S3") == "" {
-		if r := regionOf(ctx, bucket); r != "" {
+		if r := detectRegion(ctx, bucket); r != "" {
 			cfg.Region = r
 		}
 	}
@@ -195,9 +223,13 @@ func CheckBucket(ctx context.Context, dest string, opts S3Options) (BucketInfo, 
 		return BucketInfo{}, err
 	}
 	info := BucketInfo{Region: region}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if _, err := c.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)}); err != nil {
+		if parent.Err() != nil {
+			return info, parent.Err()
+		}
 		var nf *types.NotFound
 		switch {
 		case errors.As(err, &nf), strings.Contains(err.Error(), "StatusCode: 404"):

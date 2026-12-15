@@ -20,18 +20,14 @@ func DiscoverToken(hostname string) (token, source string, err error) {
 	if t := os.Getenv("TFE_TOKEN"); t != "" {
 		return t, "TFE_TOKEN", nil
 	}
-	envName := "TF_TOKEN_" + strings.NewReplacer(".", "_", "-", "__").Replace(hostname)
+	envName := tokenEnvName(hostname)
 	if t := os.Getenv(envName); t != "" {
 		return t, envName, nil
 	}
 
-	path := os.Getenv("TF_CLI_CONFIG_FILE")
-	if path == "" || !strings.HasSuffix(path, ".json") {
-		home, herr := os.UserHomeDir()
-		if herr != nil {
-			return "", "", fmt.Errorf("no token in TFE_TOKEN or %s, and no home directory: %w", envName, herr)
-		}
-		path = filepath.Join(home, ".terraform.d", "credentials.tfrc.json")
+	path, herr := CredentialsFile()
+	if herr != nil {
+		return "", "", fmt.Errorf("no token in TFE_TOKEN or %s, and no home directory: %w", envName, herr)
 	}
 	data, rerr := os.ReadFile(path)
 	if rerr != nil {
@@ -49,6 +45,26 @@ func DiscoverToken(hostname string) (token, source string, err error) {
 		return c.Token, path, nil
 	}
 	return "", "", fmt.Errorf("no token for %s in TFE_TOKEN, %s or %s (run `terraform login %s`)", hostname, envName, path, hostname)
+}
+
+// TokenEnv returns the name of the environment variable that supplies the
+// token for hostname, or "" when none is set. Such a variable takes
+// precedence over the credentials file.
+func TokenEnv(hostname string) string {
+	if hostname == "" {
+		hostname = DefaultHostname
+	}
+	if os.Getenv("TFE_TOKEN") != "" {
+		return "TFE_TOKEN"
+	}
+	if name := tokenEnvName(hostname); os.Getenv(name) != "" {
+		return name
+	}
+	return ""
+}
+
+func tokenEnvName(hostname string) string {
+	return "TF_TOKEN_" + strings.NewReplacer(".", "_", "-", "__").Replace(hostname)
 }
 
 // TokenSettingsURL is the page where a user creates an API token.
