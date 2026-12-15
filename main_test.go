@@ -601,3 +601,20 @@ func TestDistance(t *testing.T) {
 		t.Errorf("nothing is close to frobnicate, got %q", got)
 	}
 }
+
+func TestFlagsWithoutACommandStartTheGuidedFlow(t *testing.T) {
+	f := tfctest.New(t)
+	h := newHarness(t,
+		answer{"Which workspaces", "all"},
+		answer{"Where should the state go", t.TempDir()},
+		answer{"How should the files be named", "default"},
+		answer{"earlier state version", false},
+		answer{"rehearsal or the real cutover", "rehearsal"},
+		answer{"Ready?", "cancel"},
+	)
+	saveToken(t, h.home, f.URL)
+	h.mustRun(t, 130, "--hostname", f.URL, "--org", "acme")
+	if strings.Contains(h.errOut.String(), "unknown command") {
+		t.Errorf("flags alone should not be read as a command:\n%s", h.errOut)
+	}
+}

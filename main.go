@@ -113,6 +113,10 @@ func (a *app) run(ctx context.Context, args []string) int {
 		fmt.Fprintln(a.stdout, "tfc2s3", version)
 	case args[0] == "help", args[0] == "-h", args[0] == "--help":
 		printTopHelp(a.stdout)
+	case strings.HasPrefix(args[0], "-"):
+		// Flags with no command belong to the guided flow.
+		a.cmd = "wizard"
+		err = a.cmdWizard(ctx, args)
 	default:
 		names := make([]string, len(commands))
 		for i, c := range commands {
