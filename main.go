@@ -11,9 +11,11 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/Kajabi/tfc2s3/internal/export"
 	"github.com/Kajabi/tfc2s3/internal/store"
@@ -23,27 +25,6 @@ import (
 
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
-
-const usage = `tfc2s3 copies Terraform state out of HCP Terraform (Terraform Cloud) or
-Terraform Enterprise into an S3 bucket.
-
-Usage:
-  tfc2s3                                       Guided walk-through (asks what it needs)
-  tfc2s3 list   [--org ORG] [filters]          Inventory workspaces
-  tfc2s3 export [--org ORG] --to DEST [...]    Copy state to DEST
-  tfc2s3 version
-
-DEST is s3://bucket[/prefix] or a local directory.
-Run "tfc2s3 <command> -h" for the options of a command.
-
-In a terminal, tfc2s3 asks for anything it is missing: a Terraform Cloud
-token, the organization, AWS credentials. Pass --no-input (or run it from a
-script or CI) and it never asks; it fails with a message saying what to set.
-
-Credentials are looked up in the usual places first:
-  HCP Terraform  TFE_TOKEN, TF_TOKEN_<hostname>, or the "terraform login" credentials file
-  AWS            AWS_PROFILE, SSO, environment variables, instance or task role
-`
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -61,6 +42,14 @@ type app struct {
 	prompt ui.Prompter
 	// terminal is true when a person is at the keyboard.
 	terminal bool
+	// cmd is the command being run, for pointing at its help.
+	cmd string
+	// noColor records that --no-color was given, so that a command
+	// printed for the user to run again carries it.
+	noColor bool
+	// nameWidth is the longest workspace name of the copy under way, so
+	// that result lines form columns.
+	nameWidth int
 
 	whoAmI      func(context.Context, store.S3Options) (store.Identity, error)
 	checkBucket func(context.Context, string, store.S3Options) (store.BucketInfo, error)
@@ -93,12 +82,30 @@ func usagef(format string, a ...any) error {
 }
 
 func (a *app) run(ctx context.Context, args []string) int {
+	// --no-color applies to everything, so it is taken out before the
+	// command sees its arguments.
+	args = slices.DeleteFunc(slices.Clone(args), func(arg string) bool {
+		name, value, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if name != "no-color" || !strings.HasPrefix(arg, "-") {
+			return false
+		}
+		// "--no-color=false" is accepted and means what it says.
+		if on, err := strconv.ParseBool(value); !hasValue || (err == nil && on) {
+			a.ui.NoColor()
+			a.noColor = true
+		}
+		return true
+	})
+	if len(args) > 0 {
+		a.cmd = args[0]
+	}
 	var err error
 	switch {
 	case len(args) == 0 && a.terminal:
+		a.cmd = "wizard"
 		err = a.cmdWizard(ctx, nil)
 	case len(args) == 0:
-		fmt.Fprint(a.stderr, usage)
+		printTopHelp(a.stderr)
 		return 2
 	case args[0] == "wizard":
 		err = a.cmdWizard(ctx, args[1:])
@@ -106,13 +113,29 @@ func (a *app) run(ctx context.Context, args []string) int {
 		err = a.cmdList(ctx, args[1:])
 	case args[0] == "export":
 		err = a.cmdExport(ctx, args[1:])
+	case args[0] == "completion":
+		err = a.cmdCompletion(args[1:])
+	case args[0] == "__complete":
+		a.cmdComplete(ctx, args[1:])
 	case args[0] == "version", args[0] == "--version", args[0] == "-v":
 		fmt.Fprintln(a.stdout, "tfc2s3", version)
 	case args[0] == "help", args[0] == "-h", args[0] == "--help":
-		fmt.Fprint(a.stdout, usage)
+		printTopHelp(a.stdout)
+	case strings.HasPrefix(args[0], "-"):
+		// Flags with no command belong to the guided flow.
+		a.cmd = "wizard"
+		err = a.cmdWizard(ctx, args)
 	default:
-		a.ui.Fail("unknown command %q", args[0])
-		fmt.Fprint(a.stderr, "\n"+usage)
+		names := make([]string, len(commands))
+		for i, c := range commands {
+			names[i] = c.name
+		}
+		msg := fmt.Sprintf("unknown command %q.", args[0])
+		if s := closest(args[0], names); s != "" {
+			msg += fmt.Sprintf(" Did you mean %s?", a.ui.Bold(s))
+		}
+		a.ui.Fail("%s", msg)
+		a.ui.Hint("Run `tfc2s3 help` to see the commands.")
 		return 2
 	}
 	switch {
@@ -126,6 +149,9 @@ func (a *app) run(ctx context.Context, args []string) int {
 		return 1
 	case errors.Is(err, errUsage):
 		a.ui.Fail("%s", strings.TrimPrefix(err.Error(), errUsage.Error()+": "))
+		if flagSet(a.cmd) != nil && a.cmd != "wizard" {
+			a.ui.Hint("Run `tfc2s3 %s -h` to see its flags and examples.", a.cmd)
+		}
 		return 2
 	default:
 		a.ui.Fail("%v", err)
@@ -157,29 +183,34 @@ type common struct {
 }
 
 func (c *common) register(fs *flag.FlagSet) {
-	fs.StringVar(&c.org, "org", os.Getenv("TF_CLOUD_ORGANIZATION"), "organization `name` (default $TF_CLOUD_ORGANIZATION; asked for if missing)")
+	fs.StringVar(&c.org, "org", os.Getenv("TF_CLOUD_ORGANIZATION"), "organization `name` (default: $TF_CLOUD_ORGANIZATION; asked for if missing)")
 	host := os.Getenv("TF_CLOUD_HOSTNAME")
 	if host == "" {
 		host = tfc.DefaultHostname
 	}
-	fs.StringVar(&c.hostname, "hostname", host, "HCP Terraform or Terraform Enterprise `host`")
-	fs.Var(&c.tags, "tag", "only workspaces with this `tag`; repeat or comma-separate to require several")
-	fs.Var(&c.include, "workspace", "only workspaces whose name matches this `glob`; repeat or comma-separate for several")
-	fs.Var(&c.exclude, "exclude", "skip workspaces whose name matches this `glob`; repeat or comma-separate for several")
+	fs.StringVar(&c.hostname, "hostname", host, "HCP Terraform or Terraform Enterprise `host` (default: $TF_CLOUD_HOSTNAME, else app.terraform.io)")
+	fs.Var(&c.tags, "tag", "only workspaces that have this `tag`; several tags must all match")
+	fs.Var(&c.include, "workspace", "only workspaces whose name matches this `glob`, such as 'network-*'")
+	fs.Var(&c.exclude, "exclude", "skip workspaces whose name matches this `glob`")
 	fs.BoolVar(&c.asJSON, "json", false, "print results as JSON")
 	fs.BoolVar(&c.noInput, "no-input", false, "never ask questions; fail if something is missing")
+	// Handled in run before the command's flags are parsed; registered so
+	// that help and completion list it.
+	fs.Bool("no-color", false, "turn color off (also: set NO_COLOR)")
 }
 
-func (a *app) parse(fs *flag.FlagSet, c *common, args []string) error {
-	fs.SetOutput(a.stderr)
+func (a *app) parse(fs *flag.FlagSet, h help, c *common, args []string) error {
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printHelp(a.stdout, h, fs)
 			return err
 		}
-		return errUsage
+		return usagef("%s", flagProblem(fs, err))
 	}
 	if fs.NArg() > 0 {
-		return usagef("unexpected argument %q", fs.Arg(0))
+		return usagef("unexpected argument %q.", fs.Arg(0))
 	}
 	c.set = map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { c.set[f.Name] = true })
@@ -206,6 +237,26 @@ func notEmpty(what string) func(string) error {
 	}
 }
 
+// newClient returns a client that says so on screen whenever Terraform
+// Cloud makes it wait, rather than look stuck.
+func (a *app) newClient(hostname, token string) (*tfc.Client, error) {
+	client, err := tfc.New(hostname, token, "tfc2s3/"+version)
+	if err == nil {
+		client.OnRetry = a.retryNotice(a.ui.Notice)
+	}
+	return client, err
+}
+
+func (a *app) retryNotice(show func(string, time.Duration)) func(time.Duration, string) {
+	return func(wait time.Duration, reason string) {
+		in := ui.Duration(wait)
+		if wait >= time.Second {
+			in = fmt.Sprintf("%ds", int(wait.Round(time.Second).Seconds()))
+		}
+		show(fmt.Sprintf("%s, retrying in %s", reason, in), wait)
+	}
+}
+
 // connect returns a client whose token is known to work, asking for a
 // token when there is none or the one found is rejected. verbose adds a
 // line saying who is signed in.
@@ -218,7 +269,7 @@ func (a *app) connect(ctx context.Context, c *common, verbose bool) (*tfc.Client
 		a.ui.Warn("No Terraform Cloud token found for %s.", a.ui.Bold(c.host()))
 		return a.askToken(ctx, c)
 	}
-	client, err := tfc.New(c.hostname, token, "tfc2s3/"+version)
+	client, err := a.newClient(c.hostname, token)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +312,7 @@ func (a *app) askToken(ctx context.Context, c *common) (*tfc.Client, error) {
 			return nil, err
 		}
 		token = strings.TrimSpace(token)
-		client, err := tfc.New(c.hostname, token, "tfc2s3/"+version)
+		client, err := a.newClient(c.hostname, token)
 		if err != nil {
 			return nil, err
 		}
@@ -500,7 +551,7 @@ func (a *app) cmdList(ctx context.Context, args []string) error {
 	var c common
 	fs := flag.NewFlagSet("tfc2s3 list", flag.ContinueOnError)
 	c.register(fs)
-	if err := a.parse(fs, &c, args); err != nil {
+	if err := a.parse(fs, listHelp, &c, args); err != nil {
 		return err
 	}
 	client, err := a.connect(ctx, &c, false)
@@ -520,19 +571,34 @@ func (a *app) cmdList(ctx context.Context, args []string) error {
 		}
 		return writeJSON(a.stdout, wss)
 	}
+	if len(wss) == 0 {
+		a.ui.Info("No workspaces in %s match.", a.ui.Bold(c.org))
+		return nil
+	}
 	rows := make([][]string, 0, len(wss))
-	total := 0
+	total, locked := 0, 0
 	for _, w := range wss {
 		total += w.ResourceCount
+		if w.Locked {
+			locked++
+		}
 		rows = append(rows, []string{
 			w.Name, strconv.Itoa(w.ResourceCount), w.TerraformVersion, w.ExecutionMode, yesNo(w.Locked),
 			dash(w.VCSRepo), dash(w.WorkingDirectory), dash(strings.Join(w.Tags, ",")),
 		})
 	}
-	ui.Table(a.stdout, []string{"WORKSPACE", "RESOURCES", "TERRAFORM", "MODE", "LOCKED", "VCS REPO", "DIRECTORY", "TAGS"},
-		rows, map[int]bool{1: true})
+	const lockedCol = 4
+	ui.Table(a.stdout, []string{"WORKSPACE", "RESOURCES", "TERRAFORM", "MODE", "LOCKED", "VCS REPO", "DIRECTORY", "TAGS"}, rows, ui.TableOpts{
+		Right:    map[int]bool{1: true},
+		Warn:     func(col int, cell string) bool { return col == lockedCol && cell == "yes" },
+		MaxWidth: ui.Width(a.stdout),
+	})
 	a.ui.Blank()
-	a.ui.Info("%s workspaces, %s resources in %s", a.ui.Bold(strconv.Itoa(len(wss))), a.ui.Bold(strconv.Itoa(total)), c.org)
+	footer := fmt.Sprintf("%s, %s in %s", a.ui.Bold(ui.Plural(len(wss), "workspace")), a.ui.Bold(ui.Plural(total, "resource")), c.org)
+	if locked > 0 {
+		footer += a.ui.Yellow(fmt.Sprintf("  ·  %d locked", locked))
+	}
+	a.ui.Info("%s", footer)
 	return nil
 }
 
@@ -546,13 +612,13 @@ type exportFlags struct {
 
 func (e *exportFlags) register(fs *flag.FlagSet) {
 	e.common.register(fs)
-	fs.StringVar(&e.dest, "to", "", "destination: s3://bucket[/prefix] or a local `directory` (asked for if missing)")
+	fs.StringVar(&e.dest, "to", "", "where the state goes: `DEST` (asked for if missing)")
 	fs.StringVar(&e.opts.KeyTemplate, "key", export.DefaultKeyTemplate,
 		"object key `template`; fields: .Workspace .Org .WorkspaceID .WorkingDirectory .Tags")
 	fs.BoolVar(&e.opts.History, "history", false, "also copy every earlier state version, under <key>.history/")
 	fs.BoolVar(&e.opts.Lock, "lock", false, "lock each workspace before reading it and leave it locked (use at cutover)")
 	fs.BoolVar(&e.opts.DryRun, "dry-run", false, "show what would be copied without downloading or writing anything")
-	fs.IntVar(&e.opts.Concurrency, "concurrency", 4, "workspaces to copy at once (`n`)")
+	fs.IntVar(&e.opts.Concurrency, "concurrency", 4, "how many workspaces to copy at once: `n`")
 	fs.StringVar(&e.s3.Profile, "profile", "", "AWS `profile` to use (default: the AWS credential chain)")
 	fs.StringVar(&e.s3.SSE, "sse", "", "S3 server-side encryption `mode`: AES256 or aws:kms (default: the bucket's setting)")
 	fs.StringVar(&e.s3.KMSKeyID, "kms-key-id", "", "KMS `key` for --sse aws:kms (default: the bucket's key)")
@@ -563,7 +629,7 @@ func (a *app) cmdExport(ctx context.Context, args []string) error {
 	var e exportFlags
 	fs := flag.NewFlagSet("tfc2s3 export", flag.ContinueOnError)
 	e.register(fs)
-	if err := a.parse(fs, &e.common, args); err != nil {
+	if err := a.parse(fs, exportHelp, &e.common, args); err != nil {
 		return err
 	}
 	if e.opts.Concurrency < 1 {
@@ -623,22 +689,30 @@ func (a *app) copy(ctx context.Context, client *tfc.Client, e *exportFlags, wss 
 		verb = "Checking"
 	}
 	ex := &export.Exporter{TFC: client, Store: st, Opts: e.opts}
-	var spin *ui.Spinner
+	a.nameWidth = 0
+	for _, w := range wss {
+		a.nameWidth = max(a.nameWidth, len(w.Name))
+	}
+	start := time.Now()
+	var prog *ui.Progress
 	if !e.asJSON {
-		done := 0
-		spin = a.ui.Spin(fmt.Sprintf("%s 0/%d", verb, len(wss)))
+		prog = a.ui.Progress(verb, len(wss))
+		ex.Started = prog.Start
 		ex.Progress = func(r export.Result) {
-			done++
-			spin.Line(a.resultLine(r))
+			lines := []string{a.resultLine(r)}
 			if r.Note != "" {
-				spin.Line("    " + a.ui.Dim(r.Note))
+				lines = append(lines, "    "+a.ui.Dim(r.Note))
 			}
-			spin.Title(fmt.Sprintf("%s %d/%d", verb, done, len(wss)))
+			prog.Finish(r.Workspace, r.Status == export.StatusFailed, lines...)
 		}
+		// Retry notices belong beside the progress bar while it is up.
+		before := client.OnRetry
+		client.OnRetry = a.retryNotice(prog.Note)
+		defer func() { client.OnRetry = before }()
 	}
 	results, err := ex.Run(ctx, wss)
-	if spin != nil {
-		spin.Stop()
+	if prog != nil {
+		prog.Stop()
 	}
 	if err != nil {
 		return nil, err
@@ -646,57 +720,148 @@ func (a *app) copy(ctx context.Context, client *tfc.Client, e *exportFlags, wss 
 	if ctx.Err() != nil {
 		return results, ctx.Err()
 	}
+	elapsed := time.Since(start)
 
 	counts := map[string]int{}
+	bytes := 0
+	var failed []export.Result
 	for _, r := range results {
 		counts[r.Status]++
+		if r.Status == export.StatusExported {
+			bytes += r.Bytes // a failed workspace may have downloaded, but copied nothing
+		}
+		if r.Status == export.StatusFailed {
+			failed = append(failed, r)
+		}
 	}
 	if e.asJSON {
 		if err := writeJSON(a.stdout, results); err != nil {
 			return results, err
 		}
-	} else {
-		copied := "copied"
-		if e.opts.DryRun {
-			copied = "would be copied"
+		if len(failed) > 0 {
+			return results, errFailures
 		}
-		parts := []string{
-			fmt.Sprintf("%s %s", a.ui.Bold(strconv.Itoa(counts[export.StatusExported]+counts[export.StatusDryRun])), copied),
-			fmt.Sprintf("%d without state", counts[export.StatusNoState]),
-			fmt.Sprintf("%d failed", counts[export.StatusFailed]),
-		}
+		return results, nil
+	}
+
+	copied := fmt.Sprintf("%s copied", a.ui.Bold(strconv.Itoa(counts[export.StatusExported])))
+	if e.opts.DryRun {
+		copied = fmt.Sprintf("%s would be copied", a.ui.Bold(strconv.Itoa(counts[export.StatusDryRun])))
+	} else if bytes > 0 {
+		copied += " " + a.ui.Dim("("+ui.Bytes(bytes)+")")
+	}
+	parts := []string{copied}
+	if n := counts[export.StatusNoState]; n > 0 {
+		parts = append(parts, fmt.Sprintf("%d without state", n))
+	}
+	if len(failed) > 0 {
+		parts = append(parts, fmt.Sprintf("%d failed", len(failed)))
+	}
+	a.ui.Blank()
+	line := fmt.Sprintf("%s: %s%s", ui.Plural(len(results), "workspace"), strings.Join(parts, ", "), a.ui.Dim("  ·  "+ui.Duration(elapsed)))
+	if len(failed) == 0 {
+		a.ui.OK("%s", line)
+		a.backendHint(e, st, results)
+		return results, nil
+	}
+	a.ui.Fail("%s", line)
+
+	// On a long run the failures have scrolled away: say them again.
+	if len(results) > 10 {
 		a.ui.Blank()
-		line := fmt.Sprintf("%d workspaces: %s", len(results), strings.Join(parts, ", "))
-		if counts[export.StatusFailed] > 0 {
-			a.ui.Fail("%s", line)
-		} else {
-			a.ui.OK("%s", line)
+		rows := make([]ui.Pair, len(failed))
+		for i, r := range failed {
+			rows[i] = ui.Pair{Key: r.Workspace, Value: r.Error}
+		}
+		a.ui.Rows(a.ui.Mark("fail"), rows)
+	}
+	retry := *e
+	retry.tags, retry.exclude, retry.include = nil, nil, nil
+	for _, r := range failed {
+		retry.include = append(retry.include, r.Workspace)
+	}
+	a.ui.Blank()
+	a.ui.Info("To retry only %s:", map[bool]string{true: "that one", false: "those"}[len(failed) == 1])
+	cmd := retry.command()
+	if a.noColor {
+		cmd += " --no-color"
+	}
+	a.ui.Code(cmd)
+	return results, errFailures
+}
+
+// backendHint shows the backend "s3" block that reads one of the files
+// just written, which is what the person needs next.
+func (a *app) backendHint(e *exportFlags, st store.Store, results []export.Result) {
+	if e.opts.DryRun || !store.IsS3(e.dest) {
+		return
+	}
+	var r export.Result
+	for _, r = range results {
+		if r.Status == export.StatusExported {
+			break
 		}
 	}
-	if counts[export.StatusFailed] > 0 {
-		return results, errFailures
+	// Not store.ParseS3: a location is a bucket and a raw object key, and
+	// a key may hold characters ("?", "#", "%") that mean something in a URL.
+	bucket, key, ok := strings.Cut(strings.TrimPrefix(r.Location, "s3://"), "/")
+	if r.Status != export.StatusExported || !ok || !store.IsS3(r.Location) {
+		return
 	}
-	return results, nil
+	region := `"<the bucket's region>"`
+	if s, ok := st.(interface{ Region() string }); ok && s.Region() != "" {
+		region = strconv.Quote(s.Region())
+	}
+	lock := "use_lockfile = true"
+	if older(r.TerraformVersion, 1, 10) {
+		lock = `dynamodb_table = "<your lock table>"  # use_lockfile needs Terraform 1.10+`
+	}
+	a.ui.Blank()
+	if e.opts.Lock {
+		a.ui.Info("Next, in each configuration, replace the cloud {} block. For %s:", a.ui.Bold(r.Workspace))
+	} else {
+		a.ui.Info("When you cut a workspace over, this replaces its cloud {} block. For %s:", a.ui.Bold(r.Workspace))
+	}
+	a.ui.Blank()
+	a.ui.Block(fmt.Sprintf("terraform {\n  backend \"s3\" {\n    bucket = %q\n    key    = %q\n    region = %s\n    %s\n  }\n}", bucket, key, region, lock))
+	a.ui.Blank()
+	a.ui.Hint("Then run `terraform init -reconfigure` and `terraform plan`, and expect no changes.")
+}
+
+// older reports whether a Terraform version such as "1.7.5" is below
+// major.minor. An unreadable version is not older.
+func older(v string, major, minor int) bool {
+	parts := strings.SplitN(v, ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	maj, err1 := strconv.Atoi(parts[0])
+	mnr, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return maj < major || (maj == major && mnr < minor)
 }
 
 func (a *app) resultLine(r export.Result) string {
+	name := a.ui.Bold(r.Workspace) + strings.Repeat(" ", max(0, a.nameWidth-len(r.Workspace)))
 	switch r.Status {
 	case export.StatusFailed:
-		return fmt.Sprintf("  %s %s  %s", a.ui.Mark("fail"), a.ui.Bold(r.Workspace), r.Error)
+		return fmt.Sprintf("  %s %s  %s", a.ui.Mark("fail"), name, r.Error)
 	case export.StatusNoState:
-		return fmt.Sprintf("  %s %s", a.ui.Mark("skip"), a.ui.Dim(r.Workspace+"  no state yet"))
+		return fmt.Sprintf("  %s %s", a.ui.Mark("skip"), a.ui.Dim(strings.TrimRight(fmt.Sprintf("%-*s  no state yet", a.nameWidth, r.Workspace), " ")))
 	case export.StatusDryRun:
-		return fmt.Sprintf("  %s %s  %s", a.ui.Mark("ok"), a.ui.Bold(r.Workspace),
+		return fmt.Sprintf("  %s %s  %s", a.ui.Mark("ok"), name,
 			a.ui.Dim(fmt.Sprintf("serial %d  → %s", r.Serial, r.Location)))
 	}
 	detail := fmt.Sprintf("serial %d · %s", r.Serial, ui.Bytes(r.Bytes))
 	if r.HistoryVersions > 0 {
-		detail += fmt.Sprintf(" · %d versions", r.HistoryVersions)
+		detail += " · " + ui.Plural(r.HistoryVersions, "earlier version")
 	}
 	if r.Locked {
 		detail += " · locked"
 	}
-	return fmt.Sprintf("  %s %s  %s", a.ui.Mark("ok"), a.ui.Bold(r.Workspace), a.ui.Dim(detail+"  → "+r.Location))
+	return fmt.Sprintf("  %s %s  %s", a.ui.Mark("ok"), name, a.ui.Dim(detail+"  → "+r.Location))
 }
 
 func writeJSON(w io.Writer, v any) error {

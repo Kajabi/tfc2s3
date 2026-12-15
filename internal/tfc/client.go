@@ -52,6 +52,11 @@ type Client struct {
 
 	// Backoff is the base delay between retries. Tests shorten it.
 	Backoff time.Duration
+
+	// OnRetry, when set, is called before each wait for a retry with how
+	// long the wait is and why, in words fit for a status line. It can be
+	// called from several goroutines at once.
+	OnRetry func(wait time.Duration, reason string)
 }
 
 // New returns a client for hostname. A bare hostname is reached over
@@ -298,8 +303,12 @@ func (c *Client) paginate(ctx context.Context, path string, q url.Values, each f
 func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, auth bool) ([]byte, error) {
 	var lastErr error
 	var delay time.Duration
+	var reason string
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
+			if c.OnRetry != nil {
+				c.OnRetry(delay, reason)
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -331,7 +340,7 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, aut
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			lastErr = err
+			lastErr, reason = err, "connection problem"
 			continue
 		}
 		data, readErr := io.ReadAll(resp.Body)
@@ -340,7 +349,10 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, aut
 		apiErr := &APIError{Method: method, URL: redact(rawURL), Status: resp.StatusCode, Body: snippet(data)}
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
-			lastErr = apiErr
+			lastErr, reason = apiErr, fmt.Sprintf("server error (HTTP %d)", resp.StatusCode)
+			if resp.StatusCode == http.StatusTooManyRequests {
+				reason = "rate limited"
+			}
 			if s, err := strconv.ParseFloat(resp.Header.Get("Retry-After"), 64); err == nil && s >= 0 {
 				delay = time.Duration(s * float64(time.Second))
 			}
@@ -353,7 +365,7 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, aut
 			return nil, apiErr
 		}
 		if readErr != nil {
-			lastErr = readErr
+			lastErr, reason = readErr, "connection problem"
 			continue
 		}
 		return data, nil

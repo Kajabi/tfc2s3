@@ -11,12 +11,15 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"time"
 
 	"github.com/Kajabi/tfc2s3/internal/tfctest"
 )
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8765", "address to listen on")
+	latency := flag.Duration("latency", 400*time.Millisecond, "how long each state download takes")
+	throttle := flag.Int("throttle", 0, "answer this many requests with a rate limit first")
 	flag.Parse()
 	srv, err := tfctest.NewDemo(*addr)
 	if err != nil {
@@ -24,6 +27,9 @@ func main() {
 		os.Exit(1)
 	}
 	defer srv.Close()
+	srv.SetLatency(*latency)
+	srv.SetThrottle(*throttle)
+	srv.SetRetryAfter(2)
 	fmt.Printf("Demo Terraform Cloud is running.\n\n  tfc2s3 --hostname %s\n\nWhen asked for a token, use: %s\nCtrl-C to stop.\n", srv.URL, tfctest.Token)
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt)
