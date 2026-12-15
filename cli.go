@@ -299,11 +299,26 @@ organizations.
 const (
 	bashCompletion = `# tfc2s3 completion for bash
 _tfc2s3() {
-    local IFS=$'\n' line
+    # Bash splits COMP_WORDS at ":" and "=", which would break tags such
+    # as env:prod and the --flag=value form, so the words are taken from
+    # the line itself, split at whitespace only.
+    local line="${COMP_LINE:0:$COMP_POINT}" cur skip reply
+    local -a words
+    read -ra words <<< "$line"
+    [[ -z $line || $line == *[[:space:]] ]] && words+=("")
+    cur="${words[${#words[@]}-1]}"
+    # Bash replaces only what follows the last ":" or "=", so that much
+    # of each candidate has to be dropped again.
+    skip=""
+    [[ $COMP_WORDBREAKS == *:* && $cur == *:* ]] && skip="${cur%"${cur##*:}"}"
+    if [[ $COMP_WORDBREAKS == *=* && ${cur#"$skip"} == *=* ]]; then
+        skip="${cur%"${cur##*=}"}"
+    fi
     COMPREPLY=()
-    while read -r line; do
-        [[ -n $line ]] && COMPREPLY+=("${line%%$'\t'*}")
-    done < <(tfc2s3 __complete "${COMP_WORDS[@]:1:$COMP_CWORD}" 2>/dev/null)
+    while IFS= read -r reply; do
+        reply="${reply%%$'\t'*}"
+        [[ -n $reply ]] && COMPREPLY+=("${reply#"$skip"}")
+    done < <(tfc2s3 __complete "${words[@]:1}" 2>/dev/null)
 }
 complete -o default -F _tfc2s3 tfc2s3
 `
@@ -411,24 +426,35 @@ func (a *app) cmdComplete(ctx context.Context, words []string) {
 	if fs == nil {
 		return
 	}
-	// The value of a flag: "--tag <cur>".
-	if prev := strings.TrimLeft(words[len(words)-2], "-"); strings.HasPrefix(words[len(words)-2], "-") {
-		if f := fs.Lookup(prev); f != nil && !isBool(f) {
-			switch prev {
-			case "sse":
-				add("AES256", "")
-				add("aws:kms", "")
-			case "profile":
-				for _, p := range a.profiles() {
-					add(p, "")
-				}
-			case "org", "tag", "workspace", "exclude":
-				for _, v := range a.remoteCandidates(ctx, prev, words) {
-					add(v, "")
-				}
+	// The value of a flag, written either "--tag <cur>" or "--tag=<cur>".
+	// In the second form the candidates carry the "--tag=" prefix, since
+	// the shell replaces the whole word.
+	name, prefix, isValue := "", "", false
+	if n, v, ok := strings.Cut(cur, "="); ok && strings.HasPrefix(n, "-") {
+		name, prefix, cur, isValue = strings.TrimLeft(n, "-"), n+"=", v, true
+	} else if prev := words[len(words)-2]; strings.HasPrefix(prev, "-") && !strings.Contains(prev, "=") {
+		name, isValue = strings.TrimLeft(prev, "-"), true
+	}
+	if f := fs.Lookup(name); isValue && f != nil && (!isBool(f) || prefix != "") {
+		value := func(v string) {
+			if strings.HasPrefix(v, cur) {
+				out = append(out, prefix+v)
 			}
-			return
 		}
+		switch name {
+		case "sse":
+			value("AES256")
+			value("aws:kms")
+		case "profile":
+			for _, p := range a.profiles() {
+				value(p)
+			}
+		case "org", "tag", "workspace", "exclude":
+			for _, v := range a.remoteCandidates(ctx, name, words) {
+				value(v)
+			}
+		}
+		return
 	}
 	if strings.HasPrefix(cur, "-") {
 		cur = "--" + strings.TrimLeft(cur, "-")

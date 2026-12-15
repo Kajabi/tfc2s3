@@ -426,6 +426,12 @@ func (e *exportFlags) command() string {
 	if e.opts.DryRun {
 		args = append(args, "--dry-run")
 	}
+	if e.set["concurrency"] {
+		args = append(args, "--concurrency", strconv.Itoa(e.opts.Concurrency))
+	}
+	if e.noInput {
+		args = append(args, "--no-input")
+	}
 	for i, arg := range args {
 		args[i] = shellQuote(arg)
 	}

@@ -44,6 +44,9 @@ type app struct {
 	terminal bool
 	// cmd is the command being run, for pointing at its help.
 	cmd string
+	// noColor records that --no-color was given, so that a command
+	// printed for the user to run again carries it.
+	noColor bool
 	// nameWidth is the longest workspace name of the copy under way, so
 	// that result lines form columns.
 	nameWidth int
@@ -82,11 +85,16 @@ func (a *app) run(ctx context.Context, args []string) int {
 	// --no-color applies to everything, so it is taken out before the
 	// command sees its arguments.
 	args = slices.DeleteFunc(slices.Clone(args), func(arg string) bool {
-		if arg == "--no-color" || arg == "-no-color" {
-			a.ui.NoColor()
-			return true
+		name, value, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if name != "no-color" || !strings.HasPrefix(arg, "-") {
+			return false
 		}
-		return false
+		// "--no-color=false" is accepted and means what it says.
+		if on, err := strconv.ParseBool(value); !hasValue || (err == nil && on) {
+			a.ui.NoColor()
+			a.noColor = true
+		}
+		return true
 	})
 	if len(args) > 0 {
 		a.cmd = args[0]
@@ -719,7 +727,9 @@ func (a *app) copy(ctx context.Context, client *tfc.Client, e *exportFlags, wss 
 	var failed []export.Result
 	for _, r := range results {
 		counts[r.Status]++
-		bytes += r.Bytes
+		if r.Status == export.StatusExported {
+			bytes += r.Bytes // a failed workspace may have downloaded, but copied nothing
+		}
 		if r.Status == export.StatusFailed {
 			failed = append(failed, r)
 		}
@@ -772,7 +782,11 @@ func (a *app) copy(ctx context.Context, client *tfc.Client, e *exportFlags, wss 
 	}
 	a.ui.Blank()
 	a.ui.Info("To retry only %s:", map[bool]string{true: "that one", false: "those"}[len(failed) == 1])
-	a.ui.Code(retry.command())
+	cmd := retry.command()
+	if a.noColor {
+		cmd += " --no-color"
+	}
+	a.ui.Code(cmd)
 	return results, errFailures
 }
 
@@ -788,8 +802,10 @@ func (a *app) backendHint(e *exportFlags, st store.Store, results []export.Resul
 			break
 		}
 	}
-	bucket, key, err := store.ParseS3(r.Location)
-	if r.Status != export.StatusExported || err != nil {
+	// Not store.ParseS3: a location is a bucket and a raw object key, and
+	// a key may hold characters ("?", "#", "%") that mean something in a URL.
+	bucket, key, ok := strings.Cut(strings.TrimPrefix(r.Location, "s3://"), "/")
+	if r.Status != export.StatusExported || !ok || !store.IsS3(r.Location) {
 		return
 	}
 	region := `"<the bucket's region>"`

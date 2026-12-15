@@ -439,13 +439,14 @@ func TestFailuresAreRecappedWithARetryCommand(t *testing.T) {
 	h := newHarness(t)
 	saveToken(t, h.home, f.URL)
 	dest := t.TempDir()
-	h.mustRun(t, 1, "export", "--hostname", f.URL, "--org", "acme", "--to", dest)
+	h.mustRun(t, 1, "export", "--hostname", f.URL, "--org", "acme", "--to", dest, "--concurrency", "2", "--no-input", "--no-color=true")
 	got := h.errOut.String()
 	for _, want := range []string{
 		"3 workspaces: 1 copied",
 		"1 without state, 1 failed",
 		"To retry only that one:",
-		"--workspace app-prod --to " + dest,
+		"--workspace app-prod --to " + dest + " --concurrency 2 --no-input --no-color",
+		"1 copied (96 B)", // the failed workspace downloaded its state, but that is not copied
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("output is missing %q\n%s", want, got)
@@ -457,7 +458,22 @@ func TestFailuresAreRecappedWithARetryCommand(t *testing.T) {
 type bucket struct{ store.Dir }
 
 func (b bucket) Location(key string) string { return "s3://acme-state/tfc/" + key }
-func (bucket) Region() string               { return "eu-west-1" }
+
+func TestBackendBlockKeepsOddCharactersInKeys(t *testing.T) {
+	f := tfctest.New(t)
+	h := newHarness(t)
+	saveToken(t, h.home, f.URL)
+	h.whoAmI = func(context.Context, store.S3Options) (store.Identity, error) { return store.Identity{}, nil }
+	h.openStore = func(context.Context, string, store.S3Options) (store.Store, error) {
+		return bucket{store.Dir(t.TempDir())}, nil
+	}
+	h.mustRun(t, 0, "export", "--hostname", f.URL, "--org", "acme", "--workspace", "app-prod",
+		"--to", "s3://acme-state/tfc", "--key", "{{.Workspace}}/a?b#c%20d.tfstate")
+	if want := `key    = "tfc/app-prod/a?b#c%20d.tfstate"`; !strings.Contains(h.errOut.String(), want) {
+		t.Errorf("output is missing %s\n%s", want, h.errOut)
+	}
+}
+func (bucket) Region() string { return "eu-west-1" }
 
 func TestCopyToS3EndsWithTheBackendBlock(t *testing.T) {
 	f := tfctest.New(t)
@@ -549,6 +565,9 @@ func TestComplete(t *testing.T) {
 		{"organizations", []string{"list", "--hostname", f.URL, "--org", ""}, "acme"},
 		{"no organization known", []string{"list", "--hostname", f.URL, "--workspace", ""}, ""},
 		{"a destination is left to the shell", []string{"export", "--to", ""}, ""},
+		{"values in the equals form", []string{"export", "--sse=aws"}, "--sse=aws:kms"},
+		{"tags in the equals form", []string{"list", "--hostname", f.URL, "--org=acme", "--tag=env:p"}, "--tag=env:prod"},
+		{"a tag typed up to its colon", []string{"list", "--hostname", f.URL, "--org", "acme", "--tag", "env:"}, "env:dev env:prod"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := strings.Join(complete(t, tc.words...), " "); got != tc.want {
