@@ -637,3 +637,21 @@ func TestFlagsWithoutACommandStartTheGuidedFlow(t *testing.T) {
 		t.Errorf("flags alone should not be read as a command:\n%s", h.errOut)
 	}
 }
+
+func TestModuleVersion(t *testing.T) {
+	for v, want := range map[string]string{
+		"":                                     "dev",
+		"(devel)":                              "dev",
+		"v0.3.1":                               "v0.3.1",
+		"v1.0.0-rc.1":                          "v1.0.0-rc.1",
+		"v0.3.1+dirty":                         "dev",
+		"v0.0.0-20261215210544-bf3d3dba9c6c":   "dev",
+		"v0.3.2-0.20261215210544-bf3d3dba9c6c": "dev",
+		"v0.3.2-0.20261215210544-bf3d3dba9c6c+dirty": "dev",
+		"v1.0.0-rc.1.0.20261215210544-bf3d3dba9c6c":  "dev",
+	} {
+		if got := moduleVersion(v); got != want {
+			t.Errorf("moduleVersion(%q) = %q, want %q", v, got, want)
+		}
+	}
+}

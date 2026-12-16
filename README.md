@@ -9,9 +9,17 @@ HashiCorp's own `tf-migrate` only moves state *into* HCP Terraform, and
 tfc2s3 covers the way out: it reads each workspace's state through the API,
 checks it, and writes it to the object key your S3 backend will read.
 
-> **Status: early.** The guided walk-through, `list` and `export` work. Rewriting `cloud {}` blocks,
-> migrating variables and replacing runs are not automated; see
-> [What this does not migrate](#what-this-does-not-migrate).
+> **Provided as-is.** Production Engineering at Kajabi built tfc2s3 to make
+> moving off Terraform Cloud to another platform easier, and shares it to aid
+> in backing up state. It comes with no warranty and no promise of support:
+> issues and pull requests are welcome, but may not get a reply. See
+> [LICENSE](LICENSE).
+>
+> **Status: early.** The guided walk-through, `list` and `export` work, but
+> uploads to S3 have had little real-world use so far. Rehearse with
+> `--dry-run`, turn on bucket versioning, and check a copy before you rely on
+> it. Rewriting `cloud {}` blocks, migrating variables and replacing runs are
+> not automated; see [What this does not migrate](#what-this-does-not-migrate).
 
 ## Install
 
@@ -249,6 +257,8 @@ are done.
 
 The API token is sent only to the host you name with `--hostname` and, for
 HCP Terraform, to the `*.terraform.io` host that serves state downloads.
+
+To report a vulnerability in tfc2s3 itself, see [SECURITY.md](SECURITY.md).
 
 ## Development
 
