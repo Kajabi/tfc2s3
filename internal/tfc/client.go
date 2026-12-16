@@ -59,6 +59,10 @@ type Client struct {
 	OnRetry func(wait time.Duration, reason string)
 }
 
+// transport carries every request. It is nil, meaning Go's default, in
+// every normal build; only the demo build (see demo.go) sets it.
+var transport http.RoundTripper
+
 // New returns a client for hostname. A bare hostname is reached over
 // HTTPS; a full URL (scheme included) is used as given.
 func New(hostname, token, userAgent string) (*Client, error) {
@@ -77,7 +81,7 @@ func New(hostname, token, userAgent string) (*Client, error) {
 	return &Client{
 		base:    u,
 		token:   token,
-		http:    &http.Client{Timeout: 10 * time.Minute},
+		http:    &http.Client{Timeout: 10 * time.Minute, Transport: transport},
 		ua:      userAgent,
 		Backoff: time.Second,
 	}, nil

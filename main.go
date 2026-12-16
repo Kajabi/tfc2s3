@@ -332,7 +332,13 @@ func (a *app) signedIn(c *common, acct tfc.Account, how string) {
 
 // askToken prompts for a token until one works, then offers to save it.
 func (a *app) askToken(ctx context.Context, c *common) (*tfc.Client, error) {
-	a.ui.Hint("Create one at %s\nUser settings → Tokens → Create an API token. It needs read access to your workspaces.",
+	a.ui.Hint("To create one:\n"+
+		"  1. Open %s\n"+
+		"     (in Terraform Cloud: your user icon → Account settings → Tokens)\n"+
+		"  2. Choose \"Create an API token\", name it, and pick an expiration\n"+
+		"  3. Copy the token it shows; it is shown only once\n"+
+		"It needs read access to the workspaces you want to copy.\n"+
+		"Or run `terraform login`, which saves one where tfc2s3 looks for it.",
 		tfc.TokenSettingsURL(c.hostname))
 	for {
 		token, err := a.prompt.Secret("Terraform Cloud API token", "Paste it here. Input is hidden.", notEmpty("A token"))

@@ -91,8 +91,17 @@ that works:
 | HCP Terraform | `TFE_TOKEN`, then `TF_TOKEN_<hostname>` (e.g. `TF_TOKEN_app_terraform_io`), then the credentials file written by `terraform login` |
 | AWS | `--profile`, then the standard credential chain: `AWS_PROFILE`, SSO, environment variables, instance or task role |
 
-The token needs read access to the workspaces and their state versions.
-`--lock` additionally needs permission to lock workspaces.
+To create a Terraform Cloud token, either run `terraform login`, or:
+
+1. Open <https://app.terraform.io/app/settings/tokens> (your user icon →
+   **Account settings** → **Tokens**). On Terraform Enterprise, the same
+   page on your own host.
+2. Choose **Create an API token**, name it, and pick an expiration.
+3. Copy the token. It is shown only once.
+
+Paste it when tfc2s3 asks, or set it as `TFE_TOKEN`. The token needs read
+access to the workspaces and their state versions. `--lock` additionally
+needs permission to lock workspaces.
 
 In a terminal, `list` and `export` ask for whatever is missing too: a token,
 the organization, the destination, AWS credentials. In a script, in CI
