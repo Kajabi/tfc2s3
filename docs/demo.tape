@@ -1,9 +1,12 @@
 # Records docs/demo.gif and the screenshots in docs/ with https://github.com/charmbracelet/vhs
 #
-#   go build -o tfc2s3 . && go run ./internal/tfctest/demo &
+#   go build -tags demo -o tfc2s3 . && go run ./internal/tfctest/demo &
 #   vhs docs/demo.tape
+#   go build -o tfc2s3 .
 #
-# It runs against the demo server, so everything on screen is fictional.
+# The demo build sends every request to the demo server instead of Terraform
+# Cloud (see internal/tfc/demo.go), so the screen shows the host names and
+# links a real user sees while everything on it is fictional.
 
 Output docs/demo.gif
 
@@ -17,7 +20,7 @@ Set TypingSpeed 45ms
 Set WaitTimeout 30s
 
 Hide
-Type `export HOME="$(mktemp -d)" PATH="$PWD:$PATH" TF_CLOUD_HOSTNAME=http://localhost:8765 PS1='$ ' && unset TFE_TOKEN AWS_PROFILE && cd "$HOME" && clear`
+Type `export HOME="$(mktemp -d)" PATH="$PWD:$PATH" TFC2S3_DEMO_SERVER=localhost:8765 PS1='$ ' && unset TFE_TOKEN TF_CLOUD_HOSTNAME TF_TOKEN_app_terraform_io AWS_PROFILE && cd "$HOME" && clear`
 Enter
 Sleep 500ms
 Show

@@ -193,12 +193,20 @@ func (f *Server) handler() http.Handler {
 		json.NewEncoder(w).Encode(v)
 	}
 	type obj = map[string]any
+	// scheme is the one the caller used, which a forwarder in front of the
+	// fake (the demo build's transport) reports in a header.
+	scheme := func(r *http.Request) string {
+		if p := r.Header.Get("X-Forwarded-Proto"); p == "http" || p == "https" {
+			return p
+		}
+		return "http"
+	}
 	// Download links point at the host the caller used, as they do on
 	// Terraform Enterprise, so the caller's token is accepted there.
 	stateVersion := func(r *http.Request, ws Workspace, serial int) obj {
 		id := stateVersionID(ws, serial)
 		attrs := obj{"serial": serial, "terraform-version": "1.7.5", "created-at": "2026-01-02T03:04:05.000Z",
-			"hosted-state-download-url": "http://" + r.Host + "/download/" + id}
+			"hosted-state-download-url": scheme(r) + "://" + r.Host + "/download/" + id}
 		if serial < 0 {
 			attrs["serial"], attrs["hosted-state-download-url"] = -serial, ""
 		}
