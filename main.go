@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"regexp"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -24,16 +25,33 @@ import (
 	"github.com/Kajabi/tfc2s3/internal/ui"
 )
 
-// version is set at build time with -ldflags "-X main.version=...". Left
-// alone, it is the module version that "go install ...@version" recorded.
-var version = buildVersion()
+// version is set at build time with -ldflags "-X main.version=...". It has
+// no initializer because the linker can only set a string that has none.
+// Left alone, init fills it in.
+var version string
 
-func buildVersion() string {
-	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" &&
-		!strings.HasPrefix(info.Main.Version, "v0.0.0-") { // a local or untagged build
-		return info.Main.Version
+func init() {
+	if version == "" {
+		version = "dev"
+		if info, ok := debug.ReadBuildInfo(); ok {
+			version = moduleVersion(info.Main.Version)
+		}
 	}
-	return "dev"
+}
+
+// pseudoVersion matches the timestamp and commit that Go puts in the
+// version of a build from an untagged commit.
+var pseudoVersion = regexp.MustCompile(`[-.]\d{14}-[0-9a-f]{12}`)
+
+// moduleVersion turns the version Go recorded for the main module into
+// the one to show. Only a release counts: a build from "go install
+// ...@v1.2.3", or from a clean checkout of that tag. Anything else (an
+// untagged commit, a modified tree, no information) is "dev".
+func moduleVersion(v string) string {
+	if v == "" || v == "(devel)" || strings.Contains(v, "+dirty") || pseudoVersion.MatchString(v) {
+		return "dev"
+	}
+	return v
 }
 
 func main() {
