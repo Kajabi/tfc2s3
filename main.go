@@ -330,6 +330,15 @@ func (a *app) signedIn(c *common, acct tfc.Account, how string) {
 	a.ui.OK("Signed in to %s as %s %s", c.host(), a.ui.Bold(who), a.ui.Dim("("+how+")"))
 }
 
+// loginCommand is the terraform command that saves a token for host.
+// terraform login assumes app.terraform.io unless it is given a host.
+func loginCommand(host string) string {
+	if host == "" || host == tfc.DefaultHostname {
+		return "terraform login"
+	}
+	return "terraform login " + host
+}
+
 // askToken prompts for a token until one works, then offers to save it.
 func (a *app) askToken(ctx context.Context, c *common) (*tfc.Client, error) {
 	a.ui.Hint("To create one:\n"+
@@ -338,8 +347,8 @@ func (a *app) askToken(ctx context.Context, c *common) (*tfc.Client, error) {
 		"  2. Choose \"Create an API token\", name it, and pick an expiration\n"+
 		"  3. Copy the token it shows; it is shown only once\n"+
 		"It needs read access to the workspaces you want to copy.\n"+
-		"Or run `terraform login`, which saves one where tfc2s3 looks for it.",
-		tfc.TokenSettingsURL(c.hostname))
+		"Or run `%s`, which saves one where tfc2s3 looks for it.",
+		tfc.TokenSettingsURL(c.hostname), loginCommand(c.host()))
 	for {
 		token, err := a.prompt.Secret("Terraform Cloud API token", "Paste it here. Input is hidden.", notEmpty("A token"))
 		if err != nil {

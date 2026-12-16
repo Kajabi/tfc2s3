@@ -91,7 +91,8 @@ that works:
 | HCP Terraform | `TFE_TOKEN`, then `TF_TOKEN_<hostname>` (e.g. `TF_TOKEN_app_terraform_io`), then the credentials file written by `terraform login` |
 | AWS | `--profile`, then the standard credential chain: `AWS_PROFILE`, SSO, environment variables, instance or task role |
 
-To create a Terraform Cloud token, either run `terraform login`, or:
+To create a Terraform Cloud token, either run `terraform login`
+(`terraform login <hostname>` for Terraform Enterprise), or:
 
 1. Open <https://app.terraform.io/app/settings/tokens> (your user icon →
    **Account settings** → **Tokens**). On Terraform Enterprise, the same

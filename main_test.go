@@ -655,3 +655,16 @@ func TestModuleVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestLoginCommand(t *testing.T) {
+	for host, want := range map[string]string{
+		"":                     "terraform login",
+		"app.terraform.io":     "terraform login",
+		"tfe.example.com":      "terraform login tfe.example.com",
+		"tfe.example.com:8443": "terraform login tfe.example.com:8443",
+	} {
+		if got := loginCommand(host); got != want {
+			t.Errorf("loginCommand(%q) = %q, want %q", host, got, want)
+		}
+	}
+}
